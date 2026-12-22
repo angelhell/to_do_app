@@ -38,6 +38,8 @@ export const todos = pgTable('todos', {
   tags: jsonb('tags').$type<TodoTag[]>().notNull().default([]),
   links: jsonb('links').$type<TodoLink[]>().notNull().default([]),
   subtasks: jsonb('subtasks').$type<TodoSubtask[]>().notNull().default([]),
+  estimatedMinutes: integer('estimated_minutes').notNull().default(0),
+  actualMinutes: integer('actual_minutes').notNull().default(0),
   position: integer('position').notNull().default(0),
   dueAt: timestamp('due_at'),
   reminderAt: timestamp('reminder_at'),
@@ -69,7 +71,16 @@ export const todoActivities = pgTable('todo_activities', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const webhookSubscriptions = pgTable('webhook_subscriptions', {
+  id: serial('id').primaryKey(),
+  url: text('url').notNull(),
+  secret: text('secret').notNull().default(''),
+  eventType: text('event_type').notNull().default('all'),
+  insertedAt: timestamp('inserted_at').defaultNow().notNull(),
+});
+
 export type TodoRecord = typeof todos.$inferSelect;
 export type NewTodoRecord = typeof todos.$inferInsert;
 export type TodoCommentRecord = typeof todoComments.$inferSelect;
 export type TodoActivityRecord = typeof todoActivities.$inferSelect;
+export type WebhookSubscriptionRecord = typeof webhookSubscriptions.$inferSelect;

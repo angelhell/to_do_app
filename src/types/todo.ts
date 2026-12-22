@@ -37,6 +37,14 @@ export interface TodoActivity {
   createdAt: string;
 }
 
+export interface WebhookSubscription {
+  id: number;
+  url: string;
+  secret: string;
+  eventType: string;
+  insertedAt: string;
+}
+
 export interface Todo {
   id: number;
   title: string;
@@ -47,6 +55,8 @@ export interface Todo {
   tags: TodoTag[];
   links: TodoLink[];
   subtasks: TodoSubtask[];
+  estimatedMinutes: number;
+  actualMinutes: number;
   commentCount?: number;
   position: number;
   dueAt: string | null;

@@ -1,5 +1,8 @@
 {
   "name": "Todos",
   "description": "Todos application with REST API endpoints for listing and retrieving todo items.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

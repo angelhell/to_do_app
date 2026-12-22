@@ -19,6 +19,7 @@ import {
   todoComments,
   todos,
   users,
+  webhookSubscriptions,
   type TagColor,
   type TodoActivityRecord,
   type TodoCommentRecord,
@@ -28,6 +29,7 @@ import {
   type TodoRecurrence,
   type TodoSubtask,
   type TodoTag,
+  type WebhookSubscriptionRecord,
 } from './schema.ts';
 
 export const VALID_PRIORITIES: readonly TodoPriority[] = ['urgent', 'high', 'medium', 'low'];
@@ -56,6 +58,8 @@ export interface TodoDto {
   tags: TodoTag[];
   links: TodoLink[];
   subtasks: TodoSubtask[];
+  estimatedMinutes: number;
+  actualMinutes: number;
   commentCount: number;
   position: number;
   dueAt: string | null;
@@ -82,6 +86,14 @@ export interface TodoActivityDto {
   action: string;
   summary: string;
   createdAt: string;
+}
+
+export interface WebhookSubscriptionDto {
+  id: number;
+  url: string;
+  secret: string;
+  eventType: string;
+  insertedAt: string;
 }
 
 function normalizePriority(raw: unknown): TodoPriority {
@@ -262,6 +274,8 @@ export function serializeTodo(row: TodoRecord, commentCount = 0): TodoDto {
     tags: normalizeTags(row.tags),
     links: normalizeLinks(row.links),
     subtasks: normalizeSubtasks(row.subtasks),
+    estimatedMinutes: typeof row.estimatedMinutes === 'number' ? row.estimatedMinutes : 0,
+    actualMinutes: typeof row.actualMinutes === 'number' ? row.actualMinutes : 0,
     commentCount,
     position: row.position,
     dueAt: row.dueAt ? row.dueAt.toISOString() : null,
@@ -292,6 +306,16 @@ export function serializeActivity(row: TodoActivityRecord): TodoActivityDto {
     action: row.action,
     summary: row.summary,
     createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function serializeWebhook(row: WebhookSubscriptionRecord): WebhookSubscriptionDto {
+  return {
+    id: row.id,
+    url: row.url,
+    secret: row.secret,
+    eventType: row.eventType,
+    insertedAt: row.insertedAt.toISOString(),
   };
 }
 
@@ -424,6 +448,8 @@ export async function createTodo(input: {
   tags?: TodoTag[];
   links?: TodoLink[];
   subtasks?: TodoSubtask[];
+  estimatedMinutes?: number;
+  actualMinutes?: number;
   dueAt?: Date | null;
   reminderAt?: Date | null;
   authorUid?: string | null;
@@ -447,6 +473,8 @@ export async function createTodo(input: {
           tags: input.tags ?? [],
           links: input.links ?? [],
           subtasks: input.subtasks ?? [],
+          estimatedMinutes: input.estimatedMinutes ?? 0,
+          actualMinutes: input.actualMinutes ?? 0,
           position: nextPosition,
           dueAt: input.dueAt ?? null,
           reminderAt: input.reminderAt ?? null,
@@ -466,7 +494,9 @@ export async function createTodo(input: {
         createdAt: now,
       });
 
-      return serializeTodo(created, 0);
+      const dto = serializeTodo(created, 0);
+      void triggerWebhooks('todo:created', dto);
+      return dto;
     });
   } catch (error) {
     console.error('Failed to create todo:', error);
@@ -485,6 +515,8 @@ export async function updateTodo(
     tags?: TodoTag[];
     links?: TodoLink[];
     subtasks?: TodoSubtask[];
+    estimatedMinutes?: number;
+    actualMinutes?: number;
     dueAt?: Date | null;
     reminderAt?: Date | null;
   },
@@ -516,6 +548,8 @@ export async function updateTodo(
       if (patch.tags !== undefined) updateValues.tags = patch.tags;
       if (patch.links !== undefined) updateValues.links = patch.links;
       if (patch.subtasks !== undefined) updateValues.subtasks = patch.subtasks;
+      if (patch.estimatedMinutes !== undefined) updateValues.estimatedMinutes = patch.estimatedMinutes;
+      if (patch.actualMinutes !== undefined) updateValues.actualMinutes = patch.actualMinutes;
       if (patch.dueAt !== undefined) updateValues.dueAt = patch.dueAt;
       if (patch.reminderAt !== undefined) updateValues.reminderAt = patch.reminderAt;
 
@@ -528,7 +562,6 @@ export async function updateTodo(
       const updated = updatedRows[0];
       if (!updated) return null;
 
-      // Summarize meaningful edits for the audit trail
       const changeNotes: string[] = [];
       let actionType = 'edited';
 
@@ -560,6 +593,12 @@ export async function updateTodo(
         changeNotes.push(
           `Updated checklist (${doneCount}/${patch.subtasks.length} steps done)`,
         );
+      }
+      if (patch.estimatedMinutes !== undefined && patch.estimatedMinutes !== existing.estimatedMinutes) {
+        changeNotes.push(`Set estimate to ${patch.estimatedMinutes}m`);
+      }
+      if (patch.actualMinutes !== undefined && patch.actualMinutes !== existing.actualMinutes) {
+        changeNotes.push(`Logged ${patch.actualMinutes}m actual time`);
       }
       if (patch.tags !== undefined) {
         changeNotes.push(`Updated tags (${patch.tags.length})`);
@@ -617,6 +656,8 @@ export async function updateTodo(
             tags: normalizeTags(updated.tags),
             links: normalizeLinks(updated.links),
             subtasks: resetSubtasks,
+            estimatedMinutes: updated.estimatedMinutes,
+            actualMinutes: 0,
             position: nextPosition,
             dueAt: dates.dueAt,
             reminderAt: dates.reminderAt,
@@ -636,6 +677,7 @@ export async function updateTodo(
             createdAt: now,
           });
           nextOccurrence = serializeTodo(spawnedRows[0], 0);
+          void triggerWebhooks('todo:created', nextOccurrence);
         }
       }
 
@@ -645,8 +687,11 @@ export async function updateTodo(
         .where(eq(todoComments.todoId, id));
       const commentTotal = Number(countRows[0]?.total) || 0;
 
+      const todoDto = serializeTodo(updated, commentTotal);
+      void triggerWebhooks('todo:updated', todoDto);
+
       return {
-        todo: serializeTodo(updated, commentTotal),
+        todo: todoDto,
         nextOccurrence,
         activity: recordedActivity,
       };
@@ -742,10 +787,14 @@ export async function addTodoComment(
         .from(todoComments)
         .where(eq(todoComments.todoId, todoId));
 
+      const commentCount = Number(countRows[0]?.total) || 1;
+      const activity = serializeActivity(actRows[0]);
+      void triggerWebhooks('todo:commented', { todoId, comment, activity, commentCount });
+
       return {
         comment,
-        activity: serializeActivity(actRows[0]),
-        commentCount: Number(countRows[0]?.total) || 1,
+        activity,
+        commentCount,
       };
     });
   } catch (error) {
@@ -777,9 +826,15 @@ export async function deleteTodoComment(
         .from(todoComments)
         .where(eq(todoComments.todoId, todoId));
 
+      const commentCount = Number(countRows[0]?.total) || 0;
+      const deleted = deletedRows.length > 0;
+      if (deleted) {
+        void triggerWebhooks('todo:comment-deleted', { todoId, commentId, commentCount });
+      }
+
       return {
-        deleted: deletedRows.length > 0,
-        commentCount: Number(countRows[0]?.total) || 0,
+        deleted,
+        commentCount,
       };
     });
   } catch (error) {
@@ -818,7 +873,11 @@ export async function logTodoActivity(
         })
         .returning();
 
-      return rows[0] ? serializeActivity(rows[0]) : null;
+      const activity = rows[0] ? serializeActivity(rows[0]) : null;
+      if (activity) {
+        void triggerWebhooks('todo:activity', { todoId, activity });
+      }
+      return activity;
     });
   } catch (error) {
     console.error('Failed to record task activity:', error);
@@ -898,6 +957,8 @@ export async function batchUpdateTodos(
                 tags: normalizeTags(source.tags),
                 links: normalizeLinks(source.links),
                 subtasks: resetSubtasks,
+                estimatedMinutes: source.estimatedMinutes,
+                actualMinutes: 0,
                 position: nextPos--,
                 dueAt: dates.dueAt,
                 reminderAt: dates.reminderAt,
@@ -916,13 +977,20 @@ export async function batchUpdateTodos(
                 summary: `Spawned ${recurrence} occurrence from #${source.id}`,
                 createdAt: now,
               });
-              createdTodos.push(serializeTodo(spawned[0], 0));
+              const spawnedDto = serializeTodo(spawned[0], 0);
+              createdTodos.push(spawnedDto);
+              void triggerWebhooks('todo:created', spawnedDto);
             }
           }
         }
 
+        const batchDtos = updatedRows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0));
+        for (const dto of batchDtos) {
+          void triggerWebhooks('todo:updated', dto);
+        }
+
         return {
-          todos: updatedRows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          todos: batchDtos,
           createdTodos,
         };
       }
@@ -943,8 +1011,12 @@ export async function batchUpdateTodos(
             createdAt: now,
           });
         }
+        const batchDtos = rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0));
+        for (const dto of batchDtos) {
+          void triggerWebhooks('todo:updated', dto);
+        }
         return {
-          todos: rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          todos: batchDtos,
           createdTodos: [],
         };
       }
@@ -965,8 +1037,12 @@ export async function batchUpdateTodos(
             createdAt: now,
           });
         }
+        const batchDtos = rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0));
+        for (const dto of batchDtos) {
+          void triggerWebhooks('todo:updated', dto);
+        }
         return {
-          todos: rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          todos: batchDtos,
           createdTodos: [],
         };
       }
@@ -1013,7 +1089,9 @@ export async function batchUpdateTodos(
                 : `Removed tag "${operation.tagName}" (batch)`,
             createdAt: now,
           });
-          updatedRows.push(serializeTodo(saved[0], commentMap.get(row.id) ?? 0));
+          const dto = serializeTodo(saved[0], commentMap.get(row.id) ?? 0);
+          updatedRows.push(dto);
+          void triggerWebhooks('todo:updated', dto);
         }
       }
 
@@ -1032,7 +1110,11 @@ export async function batchDeleteTodos(ids: number[]): Promise<number[]> {
       .delete(todos)
       .where(inArray(todos.id, ids))
       .returning({ id: todos.id });
-    return rows.map((r) => r.id);
+    const deletedIds = rows.map((r) => r.id);
+    for (const id of deletedIds) {
+      void triggerWebhooks('todo:deleted', { id });
+    }
+    return deletedIds;
   } catch (error) {
     console.error('Failed to batch delete todos:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -1075,7 +1157,11 @@ export async function reorderTodos(orderedIds: number[]): Promise<number[]> {
 export async function deleteTodo(id: number): Promise<boolean> {
   try {
     const rows = await db.delete(todos).where(eq(todos.id, id)).returning({ id: todos.id });
-    return rows.length > 0;
+    const deleted = rows.length > 0;
+    if (deleted) {
+      void triggerWebhooks('todo:deleted', { id });
+    }
+    return deleted;
   } catch (error) {
     console.error('Failed to delete todo:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -1088,9 +1174,82 @@ export async function clearCompletedTodos(): Promise<number> {
       .delete(todos)
       .where(eq(todos.completed, true))
       .returning({ id: todos.id });
+    for (const r of rows) {
+      void triggerWebhooks('todo:deleted', { id: r.id });
+    }
     return rows.length;
   } catch (error) {
     console.error('Failed to clear completed todos:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function listWebhookSubscriptions(): Promise<WebhookSubscriptionDto[]> {
+  try {
+    const rows = await db.select().from(webhookSubscriptions).orderBy(desc(webhookSubscriptions.id));
+    return rows.map(serializeWebhook);
+  } catch (error) {
+    console.error('Failed to list webhook subscriptions:', error);
+    throw new Error('Database operation failed.', { cause: error });
+  }
+}
+
+export async function createWebhookSubscription(input: {
+  url: string;
+  secret?: string;
+  eventType?: string;
+}): Promise<WebhookSubscriptionDto> {
+  try {
+    const rows = await db
+      .insert(webhookSubscriptions)
+      .values({
+        url: input.url,
+        secret: input.secret || '',
+        eventType: input.eventType || 'all',
+      })
+      .returning();
+    return serializeWebhook(rows[0]);
+  } catch (error) {
+    console.error('Failed to create webhook subscription:', error);
+    throw new Error('Database operation failed.', { cause: error });
+  }
+}
+
+export async function deleteWebhookSubscription(id: number): Promise<boolean> {
+  try {
+    const rows = await db
+      .delete(webhookSubscriptions)
+      .where(eq(webhookSubscriptions.id, id))
+      .returning({ id: webhookSubscriptions.id });
+    return rows.length > 0;
+  } catch (error) {
+    console.error('Failed to delete webhook subscription:', error);
+    throw new Error('Database operation failed.', { cause: error });
+  }
+}
+
+export async function triggerWebhooks(eventType: string, payload: unknown) {
+  try {
+    const subs = await db.select().from(webhookSubscriptions);
+    const matching = subs.filter(
+      (s) => s.eventType === 'all' || s.eventType === eventType || s.eventType === 'todo:event',
+    );
+    if (matching.length === 0) return;
+
+    const body = JSON.stringify({ eventType, timestamp: new Date().toISOString(), payload });
+    for (const sub of matching) {
+      void fetch(sub.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sub.secret ? { 'X-Webhook-Secret': sub.secret } : {}),
+        },
+        body,
+      }).catch((err) => {
+        console.warn(`Webhook delivery failed to ${sub.url}:`, err instanceof Error ? err.message : err);
+      });
+    }
+  } catch (error) {
+    console.warn('Webhook trigger error:', error);
   }
 }

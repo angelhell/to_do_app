@@ -9,10 +9,12 @@ import {
   Repeat,
   RotateCcw,
   Send,
+  Sparkles,
   Timer,
   Trash2,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/firebase.ts';
 import { PRIORITY_META, RECURRENCE_META, RECURRENCE_OPTIONS } from '../lib/taskMeta.ts';
 import { LinkEditor } from './LinkEditor.tsx';
 import { PomodoroBar, type PomodoroMode, type PomodoroState } from './PomodoroBar.tsx';
@@ -62,6 +64,8 @@ interface TaskDetailDrawerProps {
       tags: TodoTag[];
       links: TodoLink[];
       subtasks: TodoSubtask[];
+      estimatedMinutes: number;
+      actualMinutes: number;
       dueAt: string | null;
       reminderAt: string | null;
     },
@@ -152,8 +156,13 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
   const [tags, setTags] = useState<TodoTag[]>([]);
   const [links, setLinks] = useState<TodoLink[]>([]);
   const [subtasks, setSubtasks] = useState<TodoSubtask[]>([]);
+  const [estimatedMinutes, setEstimatedMinutes] = useState<string>('0');
+  const [actualMinutes, setActualMinutes] = useState<string>('0');
   const [dueAt, setDueAt] = useState('');
   const [reminderAt, setReminderAt] = useState('');
+
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const [commentBody, setCommentBody] = useState('');
   const [authorName, setAuthorName] = useState(defaultAuthorName);
@@ -177,6 +186,8 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
     setTags(todo.tags);
     setLinks(todo.links);
     setSubtasks(todo.subtasks);
+    setEstimatedMinutes(String(todo.estimatedMinutes ?? 0));
+    setActualMinutes(String(todo.actualMinutes ?? 0));
     setDueAt(toLocalDatetimeInput(todo.dueAt));
     setReminderAt(toLocalDatetimeInput(todo.reminderAt));
   }, [todo]);
@@ -188,13 +199,28 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       description.trim() !== todo.description ||
       priority !== todo.priority ||
       recurrence !== todo.recurrence ||
+      Number(estimatedMinutes) !== (todo.estimatedMinutes ?? 0) ||
+      Number(actualMinutes) !== (todo.actualMinutes ?? 0) ||
       dueAt !== toLocalDatetimeInput(todo.dueAt) ||
       reminderAt !== toLocalDatetimeInput(todo.reminderAt) ||
       JSON.stringify(tags) !== JSON.stringify(todo.tags) ||
       JSON.stringify(links) !== JSON.stringify(todo.links) ||
       JSON.stringify(subtasks) !== JSON.stringify(todo.subtasks)
     );
-  }, [todo, title, description, priority, recurrence, dueAt, reminderAt, tags, links, subtasks]);
+  }, [
+    todo,
+    title,
+    description,
+    priority,
+    recurrence,
+    estimatedMinutes,
+    actualMinutes,
+    dueAt,
+    reminderAt,
+    tags,
+    links,
+    subtasks,
+  ]);
 
   if (!todo) return null;
 
@@ -211,9 +237,52 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       tags,
       links,
       subtasks,
+      estimatedMinutes: Math.max(0, parseInt(estimatedMinutes, 10) || 0),
+      actualMinutes: Math.max(0, parseInt(actualMinutes, 10) || 0),
       dueAt: fromLocalDatetimeInput(dueAt),
       reminderAt: fromLocalDatetimeInput(reminderAt),
     });
+  };
+
+  const handleAiBreakdown = async () => {
+    if (!title.trim() || aiGenerating) return;
+    setAiGenerating(true);
+    setAiError(null);
+    try {
+      const res = await apiFetch('/api/ai/breakdown', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title.trim(), description: description.trim() }),
+      });
+      const data = (await res.json()) as {
+        subtasks?: string[];
+        priority?: TodoPriority;
+        estimatedMinutes?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'AI breakdown failed.');
+      }
+
+      if (Array.isArray(data.subtasks) && data.subtasks.length > 0) {
+        const nextSubtasks: TodoSubtask[] = data.subtasks.map((stepTitle, idx) => ({
+          id: `ai-${idx + 1}-${Date.now()}`,
+          title: stepTitle,
+          completed: false,
+        }));
+        setSubtasks((prev) => [...prev, ...nextSubtasks]);
+      }
+      if (data.priority && (['urgent', 'high', 'medium', 'low'] as const).includes(data.priority)) {
+        setPriority(data.priority);
+      }
+      if (typeof data.estimatedMinutes === 'number' && data.estimatedMinutes > 0) {
+        setEstimatedMinutes(String(data.estimatedMinutes));
+      }
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'AI breakdown failed.');
+    } finally {
+      setAiGenerating(false);
+    }
   };
 
   const handleSubtasksChange = (nextSubtasks: TodoSubtask[], toggledOnly?: boolean) => {
@@ -222,6 +291,8 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       description.trim() !== todo.description ||
       priority !== todo.priority ||
       recurrence !== todo.recurrence ||
+      Number(estimatedMinutes) !== (todo.estimatedMinutes ?? 0) ||
+      Number(actualMinutes) !== (todo.actualMinutes ?? 0) ||
       dueAt !== toLocalDatetimeInput(todo.dueAt) ||
       reminderAt !== toLocalDatetimeInput(todo.reminderAt) ||
       JSON.stringify(tags) !== JSON.stringify(todo.tags) ||
@@ -379,13 +450,24 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
         {activeTab === 'details' ? (
           <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0">
             <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
-              <div>
-                <label
-                  htmlFor={`drawer-title-${todo.id}`}
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
-                >
-                  Task Title
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <label
+                    htmlFor={`drawer-title-${todo.id}`}
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+                  >
+                    Task Title
+                  </label>
+                  <button
+                    type="button"
+                    disabled={aiGenerating || !title.trim()}
+                    onClick={() => void handleAiBreakdown()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900/80 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                    {aiGenerating ? 'AI analyzing...' : 'AI Smart Breakdown'}
+                  </button>
+                </div>
                 <input
                   id={`drawer-title-${todo.id}`}
                   type="text"
@@ -394,6 +476,9 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
                   maxLength={200}
                   className="w-full px-3 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
                 />
+                {aiError && (
+                  <p className="text-[11px] text-red-600 dark:text-red-400">{aiError}</p>
+                )}
               </div>
 
               <div>
@@ -427,6 +512,45 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
                   subtasks={subtasks}
                   onChange={handleSubtasksChange}
                 />
+              </div>
+
+              {/* Time Tracking (Estimate vs Actual) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  <label
+                    htmlFor={`drawer-est-${todo.id}`}
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    Estimated Time (Minutes)
+                  </label>
+                  <input
+                    id={`drawer-est-${todo.id}`}
+                    type="number"
+                    min="0"
+                    step="5"
+                    value={estimatedMinutes}
+                    onChange={(e) => setEstimatedMinutes(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`drawer-act-${todo.id}`}
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    Actual Time Spent (Minutes)
+                  </label>
+                  <input
+                    id={`drawer-act-${todo.id}`}
+                    type="number"
+                    min="0"
+                    step="5"
+                    value={actualMinutes}
+                    onChange={(e) => setActualMinutes(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums font-mono"
+                  />
+                </div>
               </div>
 
               {/* Priority & Recurrence */}

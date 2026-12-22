@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI } from '@google/genai';
 import {
   VALID_PRIORITIES,
   VALID_RECURRENCES,
@@ -13,11 +14,14 @@ import {
   batchUpdateTodos,
   clearCompletedTodos,
   createTodo,
+  createWebhookSubscription,
   deleteTodo,
   deleteTodoComment,
+  deleteWebhookSubscription,
   getTodoById,
   getTodoTimeline,
   listTodos,
+  listWebhookSubscriptions,
   logTodoActivity,
   reorderTodos,
   updateTodo,
@@ -42,6 +46,11 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env['PORT']) || 3000;
 const HOST = '0.0.0.0';
 const IS_PROD = process.env['NODE_ENV'] === 'production';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
 
 type SyncEvent =
   | { type: 'presence:update'; activeCount: number }
@@ -632,6 +641,19 @@ async function startServer() {
       return;
     }
 
+    const estimatedMinutes =
+      typeof body?.estimatedMinutes === 'number' &&
+      Number.isSafeInteger(body.estimatedMinutes) &&
+      body.estimatedMinutes >= 0
+        ? body.estimatedMinutes
+        : 0;
+    const actualMinutes =
+      typeof body?.actualMinutes === 'number' &&
+      Number.isSafeInteger(body.actualMinutes) &&
+      body.actualMinutes >= 0
+        ? body.actualMinutes
+        : 0;
+
     const dueParsed = parseOptionalTimestamp(body?.dueAt, 'Due date');
     if (dueParsed.error) {
       res.status(400).json({ error: dueParsed.error });
@@ -663,6 +685,8 @@ async function startServer() {
         tags: tagsParsed.value,
         links: linksParsed.value,
         subtasks: subtasksParsed.value,
+        estimatedMinutes,
+        actualMinutes,
         dueAt: dueParsed.provided ? dueParsed.value : null,
         reminderAt: reminderParsed.provided ? reminderParsed.value : null,
         authorUid: actor.uid,
@@ -700,6 +724,8 @@ async function startServer() {
       tags?: TodoTag[];
       links?: TodoLink[];
       subtasks?: TodoSubtask[];
+      estimatedMinutes?: number;
+      actualMinutes?: number;
       dueAt?: Date | null;
       reminderAt?: Date | null;
     } = {};
@@ -779,6 +805,30 @@ async function startServer() {
     }
     if (subtasksParsed.provided) {
       patch.subtasks = subtasksParsed.value;
+    }
+
+    if (body.estimatedMinutes !== undefined) {
+      if (
+        typeof body.estimatedMinutes !== 'number' ||
+        !Number.isSafeInteger(body.estimatedMinutes) ||
+        body.estimatedMinutes < 0
+      ) {
+        res.status(400).json({ error: 'estimatedMinutes must be a non-negative integer.' });
+        return;
+      }
+      patch.estimatedMinutes = body.estimatedMinutes;
+    }
+
+    if (body.actualMinutes !== undefined) {
+      if (
+        typeof body.actualMinutes !== 'number' ||
+        !Number.isSafeInteger(body.actualMinutes) ||
+        body.actualMinutes < 0
+      ) {
+        res.status(400).json({ error: 'actualMinutes must be a non-negative integer.' });
+        return;
+      }
+      patch.actualMinutes = body.actualMinutes;
     }
 
     const dueParsed = parseOptionalTimestamp(body.dueAt, 'Due date');
@@ -1001,6 +1051,119 @@ async function startServer() {
     }
   });
 
+  // POST /api/ai/breakdown
+  app.post('/api/ai/breakdown', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const description = typeof body?.description === 'string' ? body.description.trim() : '';
+
+    if (!title) {
+      res.status(400).json({ error: 'Task title is required for AI breakdown.' });
+      return;
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: `Analyze this task and break it down into actionable subtasks (3 to 6 steps), suggest a recommended priority (urgent, high, medium, low), and estimate total completion time in minutes.
+Title: ${title}
+Description: ${description}`,
+        system_instruction:
+          'You are an expert productivity assistant. Return JSON with keys: subtasks (array of strings), priority (urgent|high|medium|low), estimatedMinutes (integer number of minutes).',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              subtasks: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Actionable subtask steps',
+              },
+              priority: {
+                type: 'string',
+                enum: ['urgent', 'high', 'medium', 'low'],
+                description: 'Recommended priority',
+              },
+              estimatedMinutes: {
+                type: 'integer',
+                description: 'Estimated minutes to complete',
+              },
+            },
+            required: ['subtasks', 'priority', 'estimatedMinutes'],
+          },
+        },
+        store: false,
+      });
+
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+      res.json(parsed);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'AI breakdown failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // GET /api/webhooks
+  app.get('/api/webhooks', async (_req: Request, res: Response) => {
+    try {
+      const subs = await listWebhookSubscriptions();
+      res.json({ subscriptions: subs });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to list webhooks.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // POST /api/webhooks
+  app.post('/api/webhooks', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const url = typeof body?.url === 'string' ? body.url.trim() : '';
+    const secret = typeof body?.secret === 'string' ? body.secret.trim() : '';
+    const eventType = typeof body?.eventType === 'string' ? body.eventType.trim() : 'all';
+
+    if (!url) {
+      res.status(400).json({ error: 'Webhook URL is required.' });
+      return;
+    }
+    try {
+      new URL(url);
+    } catch {
+      res.status(400).json({ error: 'Invalid webhook URL.' });
+      return;
+    }
+
+    try {
+      const sub = await createWebhookSubscription({ url, secret, eventType });
+      res.status(201).json({ subscription: sub });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to create webhook.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // DELETE /api/webhooks/:id
+  app.delete('/api/webhooks/:id', async (req: Request, res: Response) => {
+    const id = parseTodoId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid webhook ID.' });
+      return;
+    }
+
+    try {
+      const deleted = await deleteWebhookSubscription(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Webhook subscription not found.' });
+        return;
+      }
+      res.json({ deleted: true, id });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to delete webhook.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   // DELETE /api/todos/:id
   app.delete('/api/todos/:id', async (req: Request, res: Response) => {
     const id = parseTodoId(req.params.id);
@@ -1049,7 +1212,7 @@ async function startServer() {
       res.status(500).json({ error: 'Internal server error.' });
       return;
     }
-    res.status(500).send('Internal server error.');
+    res.status(500).send('Internal server error.' );
   });
 
   server.listen(PORT, HOST, () => {
