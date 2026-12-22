@@ -27,6 +27,7 @@ import {
   Trash2,
   Users,
   X,
+  Mic,
 } from 'lucide-react';
 import { apiFetch, auth, logOut, signInWithGoogle } from './lib/firebase.ts';
 import { exportTodosAsCsv, exportTodosAsJson } from './lib/exportUtils.ts';
@@ -40,6 +41,7 @@ import {
   getTagStyle,
 } from './lib/taskMeta.ts';
 import { ApiReference } from './components/ApiReference.tsx';
+import { CalendarGrid } from './components/CalendarGrid.tsx';
 import { BatchActionBar } from './components/BatchActionBar.tsx';
 import { CommandPalette, type CommandItem } from './components/CommandPalette.tsx';
 import { ConfettiBurst } from './components/ConfettiBurst.tsx';
@@ -199,8 +201,70 @@ export function App() {
   const [showNewDetails, setShowNewDetails] = useState<boolean>(false);
   const [smartParseEnabled, setSmartParseEnabled] = useState<boolean>(true);
   const [creating, setCreating] = useState<boolean>(false);
+  const [isDictatingTitle, setIsDictatingTitle] = useState<boolean>(false);
+  const [isDictatingDescription, setIsDictatingDescription] = useState<boolean>(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const handleDictateTitle = () => {
+    const SpeechRecognitionAPI =
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).SpeechRecognition ||
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionAPI) {
+      alert('Speech recognition is not supported in your browser.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionAPI();
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = 'en-US';
+
+      recognition.onstart = () => setIsDictatingTitle(true);
+      recognition.onresult = (event: any) => {
+        const transcript = event.results[0][0].transcript;
+        setNewTitle((prev) => (prev ? `${prev} ${transcript}` : transcript));
+      };
+      recognition.onerror = () => setIsDictatingTitle(false);
+      recognition.onend = () => setIsDictatingTitle(false);
+
+      recognition.start();
+    } catch {
+      setIsDictatingTitle(false);
+    }
+  };
+
+  const handleDictateDescription = () => {
+    const SpeechRecognitionAPI =
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).SpeechRecognition ||
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any }).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionAPI) {
+      alert('Speech recognition is not supported in your browser.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionAPI();
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = 'en-US';
+
+      recognition.onstart = () => setIsDictatingDescription(true);
+      recognition.onresult = (event: any) => {
+        const transcript = event.results[0][0].transcript;
+        setNewDescription((prev) => (prev ? `${prev} ${transcript}` : transcript));
+      };
+      recognition.onerror = () => setIsDictatingDescription(false);
+      recognition.onend = () => setIsDictatingDescription(false);
+
+      recognition.start();
+    } catch {
+      setIsDictatingDescription(false);
+    }
+  };
 
   // Keyboard selection, Multi-select & Command Palette
   const [focusedId, setFocusedId] = useState<number | null>(null);
@@ -1908,6 +1972,17 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('calendar')}
+              className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                activeTab === 'calendar'
+                  ? 'text-slate-900 dark:text-slate-100 border-slate-900 dark:border-slate-100'
+                  : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Calendar
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('analytics')}
               className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                 activeTab === 'analytics'
@@ -1960,6 +2035,27 @@ export function App() {
               if (nextTag !== undefined) setTagFilter(nextTag);
               setActiveTab('workspace');
             }}
+          />
+        ) : activeTab === 'calendar' ? (
+          <CalendarGrid
+            todos={todos}
+            onSelectTodo={openDrawer}
+            onToggleCompleted={handleToggleCompleted}
+            onCreateTaskWithDate={(dateIso) => {
+              setActiveTab('workspace');
+              const date = new Date(dateIso);
+              if (!Number.isNaN(date.getTime())) {
+                date.setHours(17, 0, 0, 0);
+                const pad = (n: number) => String(n).padStart(2, '0');
+                const localStr = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+                setNewDueAt(localStr);
+              }
+              setShowNewDetails(true);
+              setTimeout(() => {
+                titleInputRef.current?.focus();
+              }, 100);
+            }}
+            onRefresh={() => void loadTodos(true)}
           />
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-[230px_1fr] gap-7 items-start">
@@ -2373,16 +2469,30 @@ export function App() {
                   <label htmlFor="new-todo-title" className="sr-only">
                     Task title
                   </label>
-                  <input
-                    id="new-todo-title"
-                    ref={titleInputRef}
-                    type="text"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    placeholder='Quick add task... try "Ship release tomorrow 5pm !high #api"'
-                    maxLength={200}
-                    className="flex-1 min-w-[180px] px-3 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
-                  />
+                  <div className="relative flex-1 min-w-[180px] flex items-center">
+                    <input
+                      id="new-todo-title"
+                      ref={titleInputRef}
+                      type="text"
+                      value={newTitle}
+                      onChange={(e) => setNewTitle(e.target.value)}
+                      placeholder='Quick add task... try "Ship release tomorrow 5pm !high #api"'
+                      maxLength={200}
+                      className="w-full px-3 py-2 pr-9 text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleDictateTitle}
+                      title="Voice dictation for task title"
+                      className={`absolute right-2.5 p-1 rounded-md transition-colors ${
+                        isDictatingTitle
+                          ? 'text-red-600 bg-red-50 dark:bg-red-950/60 animate-pulse'
+                          : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'
+                      }`}
+                    >
+                      <Mic className="w-4 h-4" />
+                    </button>
+                  </div>
 
                   <label htmlFor="new-todo-priority" className="sr-only">
                     Task priority
@@ -2477,9 +2587,27 @@ export function App() {
                 {showNewDetails && (
                   <div className="space-y-3 pt-1">
                     <div>
-                      <label htmlFor="new-todo-description" className="sr-only">
-                        Task description
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="new-todo-description"
+                          className="text-xs font-medium text-slate-600 dark:text-slate-400"
+                        >
+                          Description or notes
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleDictateDescription}
+                          title="Voice dictation for description"
+                          className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors ${
+                            isDictatingDescription
+                              ? 'text-red-600 bg-red-50 dark:bg-red-950/60 animate-pulse font-medium'
+                              : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <Mic className="w-3.5 h-3.5" />
+                          {isDictatingDescription ? 'Listening...' : 'Voice dictation'}
+                        </button>
+                      </div>
                       <textarea
                         id="new-todo-description"
                         rows={2}
