@@ -16,7 +16,8 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'list',
     method: 'GET',
     path: '/api/todos',
-    summary: 'List all tasks ordered by manual position (?status=active|completed, ?q=search)',
+    summary:
+      'List tasks ordered by position (?status=active|completed|upcoming|overdue, ?priority=urgent|high|medium|low, ?tag=name, ?q=search)',
     defaultTarget: '/api/todos',
   },
   {
@@ -30,12 +31,19 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'create',
     method: 'POST',
     path: '/api/todos',
-    summary: 'Create a new task in PostgreSQL and broadcast to connected clients',
+    summary: 'Create a task with priority, color-coded tags, dueAt, and reminderAt',
     defaultTarget: '/api/todos',
     defaultBody: JSON.stringify(
       {
         title: 'Inspect API response',
         description: 'Created from the interactive REST API runner',
+        priority: 'high',
+        tags: [
+          { name: 'api', color: 'blue' },
+          { name: 'review', color: 'emerald' },
+        ],
+        dueAt: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
+        reminderAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
       },
       null,
       2,
@@ -45,11 +53,28 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'update',
     method: 'PATCH',
     path: '/api/todos/:id',
-    summary: 'Update title, description, or completion status',
+    summary: 'Update title, description, completed, priority, tags, dueAt, or reminderAt',
     defaultTarget: '/api/todos/1',
     defaultBody: JSON.stringify(
       {
+        priority: 'urgent',
         completed: true,
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: 'batch',
+    method: 'POST',
+    path: '/api/todos/batch',
+    summary: 'Batch complete, reopen, set priority, add/remove tag, or delete multiple task IDs',
+    defaultTarget: '/api/todos/batch',
+    defaultBody: JSON.stringify(
+      {
+        ids: [1, 2],
+        action: 'priority',
+        priority: 'high',
       },
       null,
       2,
@@ -244,7 +269,7 @@ export function ApiReference({ onDataMutated }: ApiReferenceProps) {
               </label>
               <textarea
                 id="api-request-body"
-                rows={5}
+                rows={7}
                 value={requestBody}
                 onChange={(e) => setRequestBody(e.target.value)}
                 className="w-full px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"

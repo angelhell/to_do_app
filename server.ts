@@ -5,6 +5,10 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  VALID_PRIORITIES,
+  VALID_TAG_COLORS,
+  batchDeleteTodos,
+  batchUpdateTodos,
   clearCompletedTodos,
   createTodo,
   deleteTodo,
@@ -15,6 +19,7 @@ import {
   upsertUser,
   type TodoDto,
 } from './src/db/todos.ts';
+import type { TagColor, TodoPriority, TodoTag } from './src/db/schema.ts';
 import { optionalAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,7 +35,9 @@ type SyncEvent =
   | { type: 'todo:updated'; todo: TodoDto }
   | { type: 'todo:deleted'; id: number }
   | { type: 'todos:reordered'; orderedIds: number[] }
-  | { type: 'todos:cleared'; deletedCount: number };
+  | { type: 'todos:cleared'; deletedCount: number }
+  | { type: 'todos:batch-updated'; todos: TodoDto[] }
+  | { type: 'todos:batch-deleted'; deletedIds: number[] };
 
 function parseTodoId(rawId: string | string[] | undefined): number | null {
   if (typeof rawId !== 'string' || !/^\d+$/.test(rawId)) {
@@ -38,6 +45,118 @@ function parseTodoId(rawId: string | string[] | undefined): number | null {
   }
   const parsed = Number(rawId);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parseIdArray(rawIds: unknown, maxCount = 500): { ids: number[]; error?: string } {
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return { ids: [], error: 'Provide a non-empty array of task IDs.' };
+  }
+  if (rawIds.length > maxCount) {
+    return { ids: [], error: `Too many IDs (maximum ${maxCount}).` };
+  }
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const item of rawIds) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+      return { ids: [], error: 'Task IDs must be valid positive integers.' };
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      ids.push(item);
+    }
+  }
+  return { ids };
+}
+
+function parseOptionalTimestamp(
+  raw: unknown,
+  fieldLabel: string,
+): { provided: boolean; value: Date | null; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: null };
+  }
+  if (raw === null || raw === '') {
+    return { provided: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return { provided: true, value: null, error: `${fieldLabel} must be an ISO date string or null.` };
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    return { provided: true, value: null, error: `${fieldLabel} must be a valid date.` };
+  }
+  return { provided: true, value: parsed };
+}
+
+function parseOptionalPriority(
+  raw: unknown,
+): { provided: boolean; value: TodoPriority; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: 'medium' };
+  }
+  if (typeof raw !== 'string' || !(VALID_PRIORITIES as readonly string[]).includes(raw)) {
+    return {
+      provided: true,
+      value: 'medium',
+      error: `Priority must be one of: ${VALID_PRIORITIES.join(', ')}.`,
+    };
+  }
+  return { provided: true, value: raw as TodoPriority };
+}
+
+function parseSingleTag(
+  raw: unknown,
+): { tag: TodoTag | null; error?: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { tag: null, error: 'Tag must be an object with name and optional color.' };
+  }
+  const item = raw as { name?: unknown; color?: unknown };
+  if (typeof item.name !== 'string' || item.name.trim().length === 0) {
+    return { tag: null, error: 'Tag name must be a non-empty string.' };
+  }
+  const name = item.name.trim();
+  if (name.length > 24) {
+    return { tag: null, error: 'Tag name must be 24 characters or fewer.' };
+  }
+  let color: TagColor = 'blue';
+  if (item.color !== undefined) {
+    if (typeof item.color !== 'string' || !(VALID_TAG_COLORS as readonly string[]).includes(item.color)) {
+      return {
+        tag: null,
+        error: `Tag color must be one of: ${VALID_TAG_COLORS.join(', ')}.`,
+      };
+    }
+    color = item.color as TagColor;
+  }
+  return { tag: { name, color } };
+}
+
+function parseOptionalTags(
+  raw: unknown,
+): { provided: boolean; value: TodoTag[]; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { provided: true, value: [], error: 'Tags must be an array.' };
+  }
+  if (raw.length > 8) {
+    return { provided: true, value: [], error: 'A task can have at most 8 tags.' };
+  }
+  const seen = new Set<string>();
+  const tags: TodoTag[] = [];
+  for (const entry of raw) {
+    const parsed = parseSingleTag(entry);
+    if (parsed.error || !parsed.tag) {
+      return { provided: true, value: [], error: parsed.error || 'Invalid tag entry.' };
+    }
+    const key = parsed.tag.name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      tags.push(parsed.tag);
+    }
+  }
+  return { provided: true, value: tags };
 }
 
 async function startServer() {
@@ -86,8 +205,10 @@ async function startServer() {
   app.get('/api/todos', async (req: Request, res: Response) => {
     try {
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const priority = typeof req.query.priority === 'string' ? req.query.priority : undefined;
+      const tag = typeof req.query.tag === 'string' ? req.query.tag : undefined;
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
-      const rows = await listTodos({ status, q });
+      const rows = await listTodos({ status, priority, tag, q });
       res.json({ todos: rows });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to load todos.';
@@ -98,37 +219,109 @@ async function startServer() {
   // POST /api/todos/reorder
   app.post('/api/todos/reorder', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
-    const rawOrderedIds = body?.orderedIds;
-
-    if (!Array.isArray(rawOrderedIds) || rawOrderedIds.length === 0) {
-      res.status(400).json({ error: 'orderedIds must be a non-empty array of task IDs.' });
+    const parsedIds = parseIdArray(body?.orderedIds, 2000);
+    if (parsedIds.error) {
+      res.status(400).json({ error: parsedIds.error });
       return;
-    }
-
-    if (rawOrderedIds.length > 2000) {
-      res.status(400).json({ error: 'Too many IDs in reorder payload.' });
-      return;
-    }
-
-    const orderedIds: number[] = [];
-    const seen = new Set<number>();
-    for (const item of rawOrderedIds) {
-      if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
-        res.status(400).json({ error: 'orderedIds must contain valid positive integer IDs.' });
-        return;
-      }
-      if (!seen.has(item)) {
-        seen.add(item);
-        orderedIds.push(item);
-      }
     }
 
     try {
-      const finalOrder = await reorderTodos(orderedIds);
+      const finalOrder = await reorderTodos(parsedIds.ids);
       broadcast({ type: 'todos:reordered', orderedIds: finalOrder });
       res.json({ orderedIds: finalOrder });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to reorder todos.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // POST /api/todos/batch
+  app.post('/api/todos/batch', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const parsedIds = parseIdArray(body?.ids, 500);
+    if (parsedIds.error) {
+      res.status(400).json({ error: parsedIds.error });
+      return;
+    }
+
+    const action = body?.action;
+    if (typeof action !== 'string') {
+      res.status(400).json({ error: 'Batch action is required.' });
+      return;
+    }
+
+    try {
+      if (action === 'delete') {
+        const deletedIds = await batchDeleteTodos(parsedIds.ids);
+        if (deletedIds.length > 0) {
+          broadcast({ type: 'todos:batch-deleted', deletedIds });
+        }
+        res.json({ deletedIds });
+        return;
+      }
+
+      if (action === 'complete' || action === 'reopen') {
+        const updated = await batchUpdateTodos(parsedIds.ids, { action });
+        if (updated.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: updated });
+        }
+        res.json({ todos: updated });
+        return;
+      }
+
+      if (action === 'priority') {
+        const priorityParsed = parseOptionalPriority(body?.priority);
+        if (!priorityParsed.provided || priorityParsed.error) {
+          res.status(400).json({ error: priorityParsed.error || 'Priority is required.' });
+          return;
+        }
+        const updated = await batchUpdateTodos(parsedIds.ids, {
+          action: 'priority',
+          priority: priorityParsed.value,
+        });
+        if (updated.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: updated });
+        }
+        res.json({ todos: updated });
+        return;
+      }
+
+      if (action === 'add-tag') {
+        const tagParsed = parseSingleTag(body?.tag);
+        if (tagParsed.error || !tagParsed.tag) {
+          res.status(400).json({ error: tagParsed.error || 'Tag is required.' });
+          return;
+        }
+        const updated = await batchUpdateTodos(parsedIds.ids, {
+          action: 'add-tag',
+          tag: tagParsed.tag,
+        });
+        if (updated.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: updated });
+        }
+        res.json({ todos: updated });
+        return;
+      }
+
+      if (action === 'remove-tag') {
+        if (typeof body?.tagName !== 'string' || body.tagName.trim().length === 0) {
+          res.status(400).json({ error: 'tagName is required.' });
+          return;
+        }
+        const updated = await batchUpdateTodos(parsedIds.ids, {
+          action: 'remove-tag',
+          tagName: body.tagName.trim().slice(0, 24),
+        });
+        if (updated.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: updated });
+        }
+        res.json({ todos: updated });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported batch action.' });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Batch operation failed.';
       res.status(500).json({ error: message });
     }
   });
@@ -202,6 +395,30 @@ async function startServer() {
       return;
     }
 
+    const priorityParsed = parseOptionalPriority(body?.priority);
+    if (priorityParsed.error) {
+      res.status(400).json({ error: priorityParsed.error });
+      return;
+    }
+
+    const tagsParsed = parseOptionalTags(body?.tags);
+    if (tagsParsed.error) {
+      res.status(400).json({ error: tagsParsed.error });
+      return;
+    }
+
+    const dueParsed = parseOptionalTimestamp(body?.dueAt, 'Due date');
+    if (dueParsed.error) {
+      res.status(400).json({ error: dueParsed.error });
+      return;
+    }
+
+    const reminderParsed = parseOptionalTimestamp(body?.reminderAt, 'Reminder');
+    if (reminderParsed.error) {
+      res.status(400).json({ error: reminderParsed.error });
+      return;
+    }
+
     try {
       if (req.user) {
         await upsertUser(
@@ -215,6 +432,10 @@ async function startServer() {
         title,
         description,
         completed: typeof rawCompleted === 'boolean' ? rawCompleted : false,
+        priority: priorityParsed.value,
+        tags: tagsParsed.value,
+        dueAt: dueParsed.provided ? dueParsed.value : null,
+        reminderAt: reminderParsed.provided ? reminderParsed.value : null,
         authorUid: req.user?.uid ?? null,
       });
 
@@ -240,7 +461,15 @@ async function startServer() {
       return;
     }
 
-    const patch: { title?: string; description?: string; completed?: boolean } = {};
+    const patch: {
+      title?: string;
+      description?: string;
+      completed?: boolean;
+      priority?: TodoPriority;
+      tags?: TodoTag[];
+      dueAt?: Date | null;
+      reminderAt?: Date | null;
+    } = {};
 
     if (body.title !== undefined) {
       if (typeof body.title !== 'string' || body.title.trim().length === 0) {
@@ -272,6 +501,42 @@ async function startServer() {
         return;
       }
       patch.completed = body.completed;
+    }
+
+    const priorityParsed = parseOptionalPriority(body.priority);
+    if (priorityParsed.error) {
+      res.status(400).json({ error: priorityParsed.error });
+      return;
+    }
+    if (priorityParsed.provided) {
+      patch.priority = priorityParsed.value;
+    }
+
+    const tagsParsed = parseOptionalTags(body.tags);
+    if (tagsParsed.error) {
+      res.status(400).json({ error: tagsParsed.error });
+      return;
+    }
+    if (tagsParsed.provided) {
+      patch.tags = tagsParsed.value;
+    }
+
+    const dueParsed = parseOptionalTimestamp(body.dueAt, 'Due date');
+    if (dueParsed.error) {
+      res.status(400).json({ error: dueParsed.error });
+      return;
+    }
+    if (dueParsed.provided) {
+      patch.dueAt = dueParsed.value;
+    }
+
+    const reminderParsed = parseOptionalTimestamp(body.reminderAt, 'Reminder');
+    if (reminderParsed.error) {
+      res.status(400).json({ error: reminderParsed.error });
+      return;
+    }
+    if (reminderParsed.provided) {
+      patch.reminderAt = reminderParsed.value;
     }
 
     if (Object.keys(patch).length === 0) {

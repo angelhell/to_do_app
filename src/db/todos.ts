@@ -1,16 +1,66 @@
-import { and, asc, desc, eq, ilike, min, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, lt, lte, min, or } from 'drizzle-orm';
 import { db } from './index.ts';
-import { todos, users, type TodoRecord } from './schema.ts';
+import { todos, users, type TagColor, type TodoPriority, type TodoRecord, type TodoTag } from './schema.ts';
+
+export const VALID_PRIORITIES: readonly TodoPriority[] = ['urgent', 'high', 'medium', 'low'];
+export const VALID_TAG_COLORS: readonly TagColor[] = [
+  'slate',
+  'blue',
+  'emerald',
+  'amber',
+  'rose',
+  'violet',
+];
 
 export interface TodoDto {
   id: number;
   title: string;
   description: string;
   completed: boolean;
+  priority: TodoPriority;
+  tags: TodoTag[];
   position: number;
+  dueAt: string | null;
+  reminderAt: string | null;
   authorUid: string | null;
   insertedAt: string;
   updatedAt: string;
+}
+
+function normalizePriority(raw: unknown): TodoPriority {
+  if (typeof raw === 'string' && (VALID_PRIORITIES as readonly string[]).includes(raw)) {
+    return raw as TodoPriority;
+  }
+  return 'medium';
+}
+
+function normalizeTagColor(raw: unknown): TagColor {
+  if (typeof raw === 'string' && (VALID_TAG_COLORS as readonly string[]).includes(raw)) {
+    return raw as TagColor;
+  }
+  return 'blue';
+}
+
+function normalizeTags(raw: unknown): TodoTag[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const normalized: TodoTag[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as { name?: unknown; color?: unknown };
+    if (typeof candidate.name !== 'string') continue;
+    const name = candidate.name.trim().slice(0, 24);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({
+      name,
+      color: normalizeTagColor(candidate.color),
+    });
+    if (normalized.length >= 8) break;
+  }
+  return normalized;
 }
 
 export function serializeTodo(row: TodoRecord): TodoDto {
@@ -19,7 +69,11 @@ export function serializeTodo(row: TodoRecord): TodoDto {
     title: row.title,
     description: row.description,
     completed: row.completed,
+    priority: normalizePriority(row.priority),
+    tags: normalizeTags(row.tags),
     position: row.position,
+    dueAt: row.dueAt ? row.dueAt.toISOString() : null,
+    reminderAt: row.reminderAt ? row.reminderAt.toISOString() : null,
     authorUid: row.authorUid ?? null,
     insertedAt: row.insertedAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -50,14 +104,37 @@ export async function upsertUser(uid: string, email: string, displayName?: strin
   }
 }
 
-export async function listTodos(filters?: { status?: string; q?: string }): Promise<TodoDto[]> {
+export async function listTodos(filters?: {
+  status?: string;
+  priority?: string;
+  tag?: string;
+  q?: string;
+}): Promise<TodoDto[]> {
   try {
     const conditions = [];
+    const now = new Date();
 
     if (filters?.status === 'active') {
       conditions.push(eq(todos.completed, false));
     } else if (filters?.status === 'completed') {
       conditions.push(eq(todos.completed, true));
+    } else if (filters?.status === 'overdue') {
+      conditions.push(eq(todos.completed, false));
+      conditions.push(isNotNull(todos.dueAt));
+      conditions.push(lt(todos.dueAt, now));
+    } else if (filters?.status === 'upcoming') {
+      const next24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      conditions.push(eq(todos.completed, false));
+      conditions.push(isNotNull(todos.dueAt));
+      conditions.push(gte(todos.dueAt, now));
+      conditions.push(lte(todos.dueAt, next24h));
+    }
+
+    if (
+      filters?.priority &&
+      (VALID_PRIORITIES as readonly string[]).includes(filters.priority)
+    ) {
+      conditions.push(eq(todos.priority, filters.priority));
     }
 
     const queryText = filters?.q?.trim();
@@ -72,7 +149,16 @@ export async function listTodos(filters?: { status?: string; q?: string }): Prom
       .where(conditions.length > 0 ? and(...conditions) : undefined)
       .orderBy(asc(todos.position), desc(todos.insertedAt), desc(todos.id));
 
-    return rows.map(serializeTodo);
+    const serialized = rows.map(serializeTodo);
+
+    const tagFilter = filters?.tag?.trim().toLowerCase();
+    if (tagFilter) {
+      return serialized.filter((todo) =>
+        todo.tags.some((t) => t.name.toLowerCase() === tagFilter),
+      );
+    }
+
+    return serialized;
   } catch (error) {
     console.error('Failed to list todos:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -93,6 +179,10 @@ export async function createTodo(input: {
   title: string;
   description: string;
   completed?: boolean;
+  priority?: TodoPriority;
+  tags?: TodoTag[];
+  dueAt?: Date | null;
+  reminderAt?: Date | null;
   authorUid?: string | null;
 }): Promise<TodoDto> {
   try {
@@ -107,7 +197,11 @@ export async function createTodo(input: {
         title: input.title,
         description: input.description,
         completed: input.completed ?? false,
+        priority: input.priority ?? 'medium',
+        tags: input.tags ?? [],
         position: nextPosition,
+        dueAt: input.dueAt ?? null,
+        reminderAt: input.reminderAt ?? null,
         authorUid: input.authorUid ?? null,
         insertedAt: now,
         updatedAt: now,
@@ -126,6 +220,10 @@ export async function updateTodo(
     title?: string;
     description?: string;
     completed?: boolean;
+    priority?: TodoPriority;
+    tags?: TodoTag[];
+    dueAt?: Date | null;
+    reminderAt?: Date | null;
   },
 ): Promise<TodoDto | null> {
   try {
@@ -135,6 +233,10 @@ export async function updateTodo(
     if (patch.title !== undefined) updateValues.title = patch.title;
     if (patch.description !== undefined) updateValues.description = patch.description;
     if (patch.completed !== undefined) updateValues.completed = patch.completed;
+    if (patch.priority !== undefined) updateValues.priority = patch.priority;
+    if (patch.tags !== undefined) updateValues.tags = patch.tags;
+    if (patch.dueAt !== undefined) updateValues.dueAt = patch.dueAt;
+    if (patch.reminderAt !== undefined) updateValues.reminderAt = patch.reminderAt;
 
     const rows = await db
       .update(todos)
@@ -145,6 +247,95 @@ export async function updateTodo(
     return rows[0] ? serializeTodo(rows[0]) : null;
   } catch (error) {
     console.error('Failed to update todo:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function batchUpdateTodos(
+  ids: number[],
+  operation:
+    | { action: 'complete' }
+    | { action: 'reopen' }
+    | { action: 'priority'; priority: TodoPriority }
+    | { action: 'add-tag'; tag: TodoTag }
+    | { action: 'remove-tag'; tagName: string },
+): Promise<TodoDto[]> {
+  if (ids.length === 0) return [];
+  try {
+    return await db.transaction(async (tx) => {
+      const now = new Date();
+
+      if (operation.action === 'complete' || operation.action === 'reopen') {
+        const rows = await tx
+          .update(todos)
+          .set({ completed: operation.action === 'complete', updatedAt: now })
+          .where(inArray(todos.id, ids))
+          .returning();
+        return rows.map(serializeTodo);
+      }
+
+      if (operation.action === 'priority') {
+        const rows = await tx
+          .update(todos)
+          .set({ priority: operation.priority, updatedAt: now })
+          .where(inArray(todos.id, ids))
+          .returning();
+        return rows.map(serializeTodo);
+      }
+
+      const existingRows = await tx
+        .select()
+        .from(todos)
+        .where(inArray(todos.id, ids));
+
+      const updatedRows: TodoDto[] = [];
+      for (const row of existingRows) {
+        const currentTags = normalizeTags(row.tags);
+        let nextTags: TodoTag[];
+
+        if (operation.action === 'add-tag') {
+          const targetKey = operation.tag.name.toLowerCase();
+          const hasTag = currentTags.some((t) => t.name.toLowerCase() === targetKey);
+          if (hasTag) {
+            nextTags = currentTags.map((t) =>
+              t.name.toLowerCase() === targetKey ? operation.tag : t,
+            );
+          } else {
+            nextTags = [...currentTags, operation.tag].slice(0, 8);
+          }
+        } else {
+          const removeKey = operation.tagName.trim().toLowerCase();
+          nextTags = currentTags.filter((t) => t.name.toLowerCase() !== removeKey);
+        }
+
+        const saved = await tx
+          .update(todos)
+          .set({ tags: nextTags, updatedAt: now })
+          .where(eq(todos.id, row.id))
+          .returning();
+        if (saved[0]) {
+          updatedRows.push(serializeTodo(saved[0]));
+        }
+      }
+
+      return updatedRows;
+    });
+  } catch (error) {
+    console.error('Failed to batch update todos:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function batchDeleteTodos(ids: number[]): Promise<number[]> {
+  if (ids.length === 0) return [];
+  try {
+    const rows = await db
+      .delete(todos)
+      .where(inArray(todos.id, ids))
+      .returning({ id: todos.id });
+    return rows.map((r) => r.id);
+  } catch (error) {
+    console.error('Failed to batch delete todos:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }

@@ -1,23 +1,55 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertCircle,
+  ArrowUpDown,
+  Bell,
+  Calendar,
   Check,
+  Clock,
   Command,
   GripVertical,
+  Layers,
   Moon,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Sun,
+  Tag,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { apiFetch, auth, logOut, signInWithGoogle } from './lib/firebase.ts';
+import { PRIORITY_META, PRIORITY_ORDER, getTagStyle } from './lib/taskMeta.ts';
 import { ApiReference } from './components/ApiReference.tsx';
+import { BatchActionBar } from './components/BatchActionBar.tsx';
 import { CommandPalette, type CommandItem } from './components/CommandPalette.tsx';
-import type { ActiveTab, SyncEvent, ThemeMode, Todo, TodoFilter } from './types/todo.ts';
+import { ConfettiBurst } from './components/ConfettiBurst.tsx';
+import { TagEditor } from './components/TagEditor.tsx';
+import type {
+  ActiveTab,
+  SyncEvent,
+  TagColor,
+  ThemeMode,
+  Todo,
+  TodoFilter,
+  TodoGroupBy,
+  TodoPriority,
+  TodoSortBy,
+  TodoTag,
+} from './types/todo.ts';
+
+interface TodoGroup {
+  key: string;
+  label: string;
+  dotClass?: string;
+  tagColor?: TagColor;
+  items: Todo[];
+}
+
+const UPCOMING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 function formatTimestamp(iso: string): string {
   const date = new Date(iso);
@@ -28,6 +60,45 @@ function formatTimestamp(iso: string): string {
     hour: 'numeric',
     minute: '2-digit',
   }).format(date);
+}
+
+function toLocalDatetimeInput(iso: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalDatetimeInput(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
+}
+
+type DeadlineStatus = 'overdue' | 'upcoming' | 'scheduled' | 'completed';
+
+function getDeadlineInfo(
+  todo: Todo,
+  nowMs: number,
+): { status: DeadlineStatus; label: string } | null {
+  if (!todo.dueAt) return null;
+  const dueMs = new Date(todo.dueAt).getTime();
+  if (Number.isNaN(dueMs)) return null;
+  const formatted = formatTimestamp(todo.dueAt);
+
+  if (todo.completed) {
+    return { status: 'completed', label: `Due ${formatted}` };
+  }
+  if (dueMs < nowMs) {
+    return { status: 'overdue', label: `Overdue · ${formatted}` };
+  }
+  if (dueMs - nowMs <= UPCOMING_WINDOW_MS) {
+    return { status: 'upcoming', label: `Upcoming · ${formatted}` };
+  }
+  return { status: 'scheduled', label: `Due ${formatted}` };
 }
 
 function applyOrderIds(items: Todo[], orderedIds: number[]): Todo[] {
@@ -52,7 +123,26 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<TodoFilter>('all');
+  const [priorityFilter, setPriorityFilter] = useState<TodoPriority | 'all'>('all');
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [groupBy, setGroupBy] = useState<TodoGroupBy>('none');
+  const [sortBy, setSortBy] = useState<TodoSortBy>('manual');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Live clock for overdue / upcoming badges and reminders
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [dismissedReminders, setDismissedReminders] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('todos-dismissed-reminders');
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const notifiedKeysRef = useRef<Set<string>>(new Set());
+  const [notificationPermission, setNotificationPermission] = useState<string>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'denied',
+  );
 
   // Theme state synced with <html class="dark">
   const [theme, setTheme] = useState<ThemeMode>(() =>
@@ -65,17 +155,32 @@ export function App() {
   const [activeEditors, setActiveEditors] = useState<number>(1);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
-  // Quick-create state (compact single-line by default, expandable notes)
+  // Quick-create state
   const [newTitle, setNewTitle] = useState<string>('');
   const [newDescription, setNewDescription] = useState<string>('');
-  const [showNewNotes, setShowNewNotes] = useState<boolean>(false);
+  const [newPriority, setNewPriority] = useState<TodoPriority>('medium');
+  const [newTags, setNewTags] = useState<TodoTag[]>([]);
+  const [newDueAt, setNewDueAt] = useState<string>('');
+  const [newReminderAt, setNewReminderAt] = useState<string>('');
+  const [showNewDetails, setShowNewDetails] = useState<boolean>(false);
   const [creating, setCreating] = useState<boolean>(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Keyboard selection & Command Palette
+  // Keyboard selection, Multi-select & Command Palette
   const [focusedId, setFocusedId] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const lastSelectedIdRef = useRef<number | null>(null);
+  const [batchBusy, setBatchBusy] = useState<boolean>(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [confettiBurstKey, setConfettiBurstKey] = useState<number>(0);
+  const prevViewSnapshotRef = useRef<{
+    filter: TodoFilter;
+    priorityFilter: TodoPriority | 'all';
+    tagFilter: string | null;
+    searchQuery: string;
+    filteredIncompleteIds: number[];
+  } | null>(null);
 
   // Drag-and-drop state
   const [draggedId, setDraggedId] = useState<number | null>(null);
@@ -85,6 +190,10 @@ export function App() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editTitle, setEditTitle] = useState<string>('');
   const [editDescription, setEditDescription] = useState<string>('');
+  const [editPriority, setEditPriority] = useState<TodoPriority>('medium');
+  const [editTags, setEditTags] = useState<TodoTag[]>([]);
+  const [editDueAt, setEditDueAt] = useState<string>('');
+  const [editReminderAt, setEditReminderAt] = useState<string>('');
   const [savingId, setSavingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [clearingCompleted, setClearingCompleted] = useState<boolean>(false);
@@ -92,6 +201,13 @@ export function App() {
   // Optional Firebase user attribution
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -191,6 +307,12 @@ export function App() {
             setTodos((prev) => applyOrderIds(prev, event.orderedIds));
           } else if (event.type === 'todos:cleared') {
             setTodos((prev) => prev.filter((item) => !item.completed));
+          } else if (event.type === 'todos:batch-updated') {
+            const updatedMap = new Map(event.todos.map((item) => [item.id, item]));
+            setTodos((prev) => prev.map((item) => updatedMap.get(item.id) ?? item));
+          } else if (event.type === 'todos:batch-deleted') {
+            const deletedSet = new Set(event.deletedIds);
+            setTodos((prev) => prev.filter((item) => !deletedSet.has(item.id)));
           }
         } catch {
           // Ignore malformed event
@@ -214,6 +336,7 @@ export function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
         void loadTodos(true);
       }
     };
@@ -231,27 +354,304 @@ export function App() {
 
   const counts = useMemo(() => {
     const total = todos.length;
-    const completed = todos.filter((t) => t.completed).length;
+    let completed = 0;
+    let overdue = 0;
+    let upcoming = 0;
+
+    for (const t of todos) {
+      if (t.completed) {
+        completed += 1;
+        continue;
+      }
+      if (t.dueAt) {
+        const dueMs = new Date(t.dueAt).getTime();
+        if (!Number.isNaN(dueMs)) {
+          if (dueMs < nowMs) {
+            overdue += 1;
+          } else if (dueMs - nowMs <= UPCOMING_WINDOW_MS) {
+            upcoming += 1;
+          }
+        }
+      }
+    }
+
     const active = total - completed;
     const rate = total > 0 ? Math.round((completed / total) * 100) : 0;
-    return { total, active, completed, rate };
+    return { total, active, completed, overdue, upcoming, rate };
+  }, [todos, nowMs]);
+
+  const dueReminders = useMemo(() => {
+    const dismissedSet = new Set(dismissedReminders);
+    return todos.filter((todo) => {
+      if (todo.completed || !todo.reminderAt) return false;
+      const reminderMs = new Date(todo.reminderAt).getTime();
+      if (Number.isNaN(reminderMs) || reminderMs > nowMs) return false;
+      const key = `${todo.id}:${todo.reminderAt}`;
+      return !dismissedSet.has(key);
+    });
+  }, [todos, nowMs, dismissedReminders]);
+
+  // Fire optional native desktop notifications once per reminder
+  useEffect(() => {
+    if (notificationPermission !== 'granted' || typeof Notification === 'undefined') {
+      return;
+    }
+    for (const todo of dueReminders) {
+      const key = `${todo.id}:${todo.reminderAt}`;
+      if (!notifiedKeysRef.current.has(key)) {
+        notifiedKeysRef.current.add(key);
+        try {
+          new Notification(`Reminder: ${todo.title}`, {
+            body: todo.dueAt
+              ? `Due ${formatTimestamp(todo.dueAt)}`
+              : todo.description || 'Scheduled task reminder',
+          });
+        } catch {
+          // Ignore browser notification restrictions
+        }
+      }
+    }
+  }, [dueReminders, notificationPermission]);
+
+  const dismissReminder = useCallback((todo: Todo) => {
+    if (!todo.reminderAt) return;
+    const key = `${todo.id}:${todo.reminderAt}`;
+    setDismissedReminders((prev) => {
+      if (prev.includes(key)) return prev;
+      const next = [...prev, key].slice(-100);
+      try {
+        localStorage.setItem('todos-dismissed-reminders', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleRequestNotifications = async () => {
+    if (typeof Notification === 'undefined') return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+    } catch {
+      // Ignore permission request errors
+    }
+  };
+
+  const availableTags = useMemo(() => {
+    const map = new Map<string, { tag: TodoTag; count: number }>();
+    for (const todo of todos) {
+      for (const tag of todo.tags) {
+        const key = tag.name.toLowerCase();
+        const existing = map.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          map.set(key, { tag, count: 1 });
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.tag.name.localeCompare(b.tag.name),
+    );
+  }, [todos]);
+
+  const allTagItems = useMemo(
+    () => availableTags.map((entry) => entry.tag),
+    [availableTags],
+  );
+
+  // Prune deleted tasks from selectedIds
+  useEffect(() => {
+    const existingIds = new Set(todos.map((t) => t.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      for (const id of prev) {
+        if (!existingIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (existingIds.has(id)) next.add(id);
+      }
+      return next;
+    });
   }, [todos]);
 
   const filteredTodos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return todos.filter((todo) => {
+    const activeTagKey = tagFilter ? tagFilter.toLowerCase() : null;
+
+    const matching = todos.filter((todo) => {
       if (filter === 'active' && todo.completed) return false;
       if (filter === 'completed' && !todo.completed) return false;
+      if (filter === 'overdue') {
+        if (todo.completed || !todo.dueAt) return false;
+        const dueMs = new Date(todo.dueAt).getTime();
+        if (Number.isNaN(dueMs) || dueMs >= nowMs) return false;
+      }
+      if (filter === 'upcoming') {
+        if (todo.completed || !todo.dueAt) return false;
+        const dueMs = new Date(todo.dueAt).getTime();
+        if (Number.isNaN(dueMs) || dueMs < nowMs || dueMs - nowMs > UPCOMING_WINDOW_MS) {
+          return false;
+        }
+      }
+      if (priorityFilter !== 'all' && todo.priority !== priorityFilter) {
+        return false;
+      }
+      if (
+        activeTagKey &&
+        !todo.tags.some((t) => t.name.toLowerCase() === activeTagKey)
+      ) {
+        return false;
+      }
       if (q) {
         const matchesTitle = todo.title.toLowerCase().includes(q);
         const matchesDescription = todo.description.toLowerCase().includes(q);
-        if (!matchesTitle && !matchesDescription) return false;
+        const matchesTag = todo.tags.some((t) => t.name.toLowerCase().includes(q));
+        if (!matchesTitle && !matchesDescription && !matchesTag) return false;
       }
       return true;
     });
-  }, [todos, filter, searchQuery]);
 
-  // Keep focusedId valid across filters/deletes
+    if (sortBy === 'manual') {
+      return matching;
+    }
+
+    return [...matching].sort((a, b) => {
+      if (sortBy === 'priority') {
+        const diff = PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
+        if (diff !== 0) return diff;
+        return a.position - b.position;
+      }
+      if (sortBy === 'dueDate') {
+        const aDue = a.dueAt ? new Date(a.dueAt).getTime() : Number.POSITIVE_INFINITY;
+        const bDue = b.dueAt ? new Date(b.dueAt).getTime() : Number.POSITIVE_INFINITY;
+        if (aDue !== bDue) return aDue - bDue;
+        return PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];
+      }
+      // newest
+      return (
+        new Date(b.insertedAt).getTime() - new Date(a.insertedAt).getTime() ||
+        b.id - a.id
+      );
+    });
+  }, [todos, filter, priorityFilter, tagFilter, searchQuery, sortBy, nowMs]);
+
+  const groupedTodos = useMemo<TodoGroup[]>(() => {
+    if (groupBy === 'none') {
+      return [{ key: 'all', label: '', items: filteredTodos }];
+    }
+
+    if (groupBy === 'priority') {
+      const order: TodoPriority[] = ['urgent', 'high', 'medium', 'low'];
+      return order
+        .map((p) => ({
+          key: `priority-${p}`,
+          label: PRIORITY_META[p].label,
+          dotClass: PRIORITY_META[p].dotClass,
+          items: filteredTodos.filter((t) => t.priority === p),
+        }))
+        .filter((g) => g.items.length > 0);
+    }
+
+    if (groupBy === 'status') {
+      return [
+        {
+          key: 'status-active',
+          label: 'Active',
+          items: filteredTodos.filter((t) => !t.completed),
+        },
+        {
+          key: 'status-completed',
+          label: 'Completed',
+          items: filteredTodos.filter((t) => t.completed),
+        },
+      ].filter((g) => g.items.length > 0);
+    }
+
+    // groupBy === 'tag'
+    const tagMap = new Map<string, { label: string; colorTag: TodoTag; items: Todo[] }>();
+    const untagged: Todo[] = [];
+
+    for (const todo of filteredTodos) {
+      if (todo.tags.length === 0) {
+        untagged.push(todo);
+        continue;
+      }
+      for (const tag of todo.tags) {
+        const key = tag.name.toLowerCase();
+        const existing = tagMap.get(key);
+        if (existing) {
+          existing.items.push(todo);
+        } else {
+          tagMap.set(key, { label: tag.name, colorTag: tag, items: [todo] });
+        }
+      }
+    }
+
+    const groups: TodoGroup[] = Array.from(tagMap.entries())
+      .sort((a, b) => a[1].label.localeCompare(b[1].label))
+      .map(([key, value]) => ({
+        key: `tag-${key}`,
+        label: value.label,
+        tagColor: value.colorTag.color,
+        items: value.items,
+      }));
+
+    if (untagged.length > 0) {
+      groups.push({
+        key: 'tag-untagged',
+        label: 'Untagged',
+        tagColor: 'slate',
+        items: untagged,
+      });
+    }
+
+    return groups;
+  }, [filteredTodos, groupBy]);
+
+  useEffect(() => {
+    if (loading || activeTab !== 'workspace') {
+      prevViewSnapshotRef.current = null;
+      return;
+    }
+
+    const currentIncompleteIds = filteredTodos
+      .filter((t) => !t.completed)
+      .map((t) => t.id);
+
+    const prev = prevViewSnapshotRef.current;
+    if (
+      prev &&
+      prev.filter === filter &&
+      prev.priorityFilter === priorityFilter &&
+      prev.tagFilter === tagFilter &&
+      prev.searchQuery === searchQuery &&
+      prev.filteredIncompleteIds.length > 0 &&
+      currentIncompleteIds.length === 0
+    ) {
+      const completedInView = prev.filteredIncompleteIds.some((id) =>
+        todos.some((t) => t.id === id && t.completed),
+      );
+      if (completedInView) {
+        setConfettiBurstKey((k) => k + 1);
+      }
+    }
+
+    prevViewSnapshotRef.current = {
+      filter,
+      priorityFilter,
+      tagFilter,
+      searchQuery,
+      filteredIncompleteIds: currentIncompleteIds,
+    };
+  }, [todos, filteredTodos, filter, priorityFilter, tagFilter, searchQuery, loading, activeTab]);
+
   useEffect(() => {
     if (filteredTodos.length === 0) {
       setFocusedId(null);
@@ -281,6 +681,10 @@ export function App() {
         body: JSON.stringify({
           title: trimmedTitle,
           description: newDescription.trim(),
+          priority: newPriority,
+          tags: newTags,
+          dueAt: fromLocalDatetimeInput(newDueAt),
+          reminderAt: fromLocalDatetimeInput(newReminderAt),
         }),
       });
       const data = (await res.json()) as { todo?: Todo; error?: string };
@@ -294,7 +698,11 @@ export function App() {
       setFocusedId(data.todo.id);
       setNewTitle('');
       setNewDescription('');
-      setShowNewNotes(false);
+      setNewPriority('medium');
+      setNewTags([]);
+      setNewDueAt('');
+      setNewReminderAt('');
+      setShowNewDetails(false);
       if (filter === 'completed') {
         setFilter('all');
       }
@@ -336,10 +744,36 @@ export function App() {
     }
   }, []);
 
+  const handleSnoozeReminder = async (todo: Todo, minutes = 15) => {
+    const snoozedIso = new Date(Date.now() + minutes * 60 * 1000).toISOString();
+    setError(null);
+
+    try {
+      const res = await apiFetch(`/api/todos/${todo.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ reminderAt: snoozedIso }),
+      });
+      const data = (await res.json()) as { todo?: Todo; error?: string };
+      if (!res.ok || !data.todo) {
+        throw new Error(data.error || 'Failed to snooze reminder.');
+      }
+      setTodos((prev) =>
+        prev.map((item) => (item.id === todo.id ? data.todo! : item)),
+      );
+      setNowMs(Date.now());
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to snooze reminder.');
+    }
+  };
+
   const startEditing = useCallback((todo: Todo) => {
     setEditingId(todo.id);
     setEditTitle(todo.title);
     setEditDescription(todo.description);
+    setEditPriority(todo.priority);
+    setEditTags(todo.tags);
+    setEditDueAt(toLocalDatetimeInput(todo.dueAt));
+    setEditReminderAt(toLocalDatetimeInput(todo.reminderAt));
     setFocusedId(todo.id);
   }, []);
 
@@ -347,6 +781,10 @@ export function App() {
     setEditingId(null);
     setEditTitle('');
     setEditDescription('');
+    setEditPriority('medium');
+    setEditTags([]);
+    setEditDueAt('');
+    setEditReminderAt('');
   }, []);
 
   const handleSaveEdit = async (id: number) => {
@@ -365,6 +803,10 @@ export function App() {
         body: JSON.stringify({
           title: trimmedTitle,
           description: editDescription.trim(),
+          priority: editPriority,
+          tags: editTags,
+          dueAt: fromLocalDatetimeInput(editDueAt),
+          reminderAt: fromLocalDatetimeInput(editReminderAt),
         }),
       });
       const data = (await res.json()) as { todo?: Todo; error?: string };
@@ -428,6 +870,111 @@ export function App() {
       setClearingCompleted(false);
     }
   }, [counts.completed, clearingCompleted]);
+
+  const handleToggleSelect = useCallback(
+    (id: number, shiftKey = false) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastSelectedIdRef.current !== null) {
+          const anchorIdx = filteredTodos.findIndex(
+            (t) => t.id === lastSelectedIdRef.current,
+          );
+          const targetIdx = filteredTodos.findIndex((t) => t.id === id);
+          if (anchorIdx !== -1 && targetIdx !== -1) {
+            const start = Math.min(anchorIdx, targetIdx);
+            const end = Math.max(anchorIdx, targetIdx);
+            for (let i = start; i <= end; i++) {
+              next.add(filteredTodos[i].id);
+            }
+            lastSelectedIdRef.current = id;
+            return next;
+          }
+        }
+        if (next.has(id)) {
+          next.delete(id);
+        } else {
+          next.add(id);
+        }
+        lastSelectedIdRef.current = id;
+        return next;
+      });
+    },
+    [filteredTodos],
+  );
+
+  const allVisibleSelected = useMemo(
+    () =>
+      filteredTodos.length > 0 &&
+      filteredTodos.every((todo) => selectedIds.has(todo.id)),
+    [filteredTodos, selectedIds],
+  );
+
+  const handleToggleSelectAllVisible = useCallback(() => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const todo of filteredTodos) {
+          next.delete(todo.id);
+        }
+      } else {
+        for (const todo of filteredTodos) {
+          next.add(todo.id);
+        }
+      }
+      return next;
+    });
+  }, [allVisibleSelected, filteredTodos]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  }, []);
+
+  const runBatchAction = useCallback(
+    async (
+      payload:
+        | { action: 'complete' | 'reopen' | 'delete' }
+        | { action: 'priority'; priority: TodoPriority }
+        | { action: 'add-tag'; tag: TodoTag }
+        | { action: 'remove-tag'; tagName: string },
+    ) => {
+      const ids = Array.from(selectedIds);
+      if (ids.length === 0 || batchBusy) return;
+
+      setBatchBusy(true);
+      setError(null);
+
+      try {
+        const res = await apiFetch('/api/todos/batch', {
+          method: 'POST',
+          body: JSON.stringify({ ids, ...payload }),
+        });
+        const data = (await res.json()) as {
+          todos?: Todo[];
+          deletedIds?: number[];
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Batch action failed.');
+        }
+
+        if (payload.action === 'delete') {
+          const deletedSet = new Set(data.deletedIds ?? ids);
+          setTodos((prev) => prev.filter((t) => !deletedSet.has(t.id)));
+          setSelectedIds(new Set());
+          lastSelectedIdRef.current = null;
+        } else if (data.todos) {
+          const updatedMap = new Map(data.todos.map((t) => [t.id, t]));
+          setTodos((prev) => prev.map((t) => updatedMap.get(t.id) ?? t));
+        }
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Batch action failed.');
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [selectedIds, batchBusy],
+  );
 
   const persistReorder = useCallback(
     async (nextList: Todo[], previousList: Todo[]) => {
@@ -514,6 +1061,9 @@ export function App() {
         if (editingId !== null) {
           e.preventDefault();
           cancelEditing();
+        } else if (selectedIds.size > 0) {
+          e.preventDefault();
+          handleClearSelection();
         } else if (isTyping && target instanceof HTMLElement) {
           target.blur();
         }
@@ -553,6 +1103,9 @@ export function App() {
       } else if ((e.key === 'x' || e.key === ' ') && focusedTodo) {
         e.preventDefault();
         void handleToggleCompleted(focusedTodo);
+      } else if (e.key === 's' && focusedTodo) {
+        e.preventDefault();
+        handleToggleSelect(focusedTodo.id, e.shiftKey);
       } else if ((e.key === 'e' || e.key === 'Enter') && focusedTodo) {
         e.preventDefault();
         startEditing(focusedTodo);
@@ -570,6 +1123,10 @@ export function App() {
       } else if (e.key === '2') {
         setFilter('active');
       } else if (e.key === '3') {
+        setFilter('upcoming');
+      } else if (e.key === '4') {
+        setFilter('overdue');
+      } else if (e.key === '5') {
         setFilter('completed');
       } else if (e.key === 'd') {
         e.preventDefault();
@@ -583,9 +1140,12 @@ export function App() {
     activeTab,
     paletteOpen,
     editingId,
+    selectedIds.size,
     filteredTodos,
     focusedId,
     cancelEditing,
+    handleClearSelection,
+    handleToggleSelect,
     moveFocusedByOffset,
     handleToggleCompleted,
     startEditing,
@@ -642,13 +1202,69 @@ export function App() {
         },
       },
       {
-        id: 'filter-completed',
-        label: 'Show completed tasks',
+        id: 'filter-upcoming',
+        label: 'Show upcoming deadlines',
         group: 'Filters',
         shortcut: '3',
         run: () => {
           setActiveTab('workspace');
+          setFilter('upcoming');
+        },
+      },
+      {
+        id: 'filter-overdue',
+        label: 'Show overdue tasks',
+        group: 'Filters',
+        shortcut: '4',
+        run: () => {
+          setActiveTab('workspace');
+          setFilter('overdue');
+        },
+      },
+      {
+        id: 'filter-completed',
+        label: 'Show completed tasks',
+        group: 'Filters',
+        shortcut: '5',
+        run: () => {
+          setActiveTab('workspace');
           setFilter('completed');
+        },
+      },
+      {
+        id: 'select-all-visible',
+        label: allVisibleSelected ? 'Deselect all visible tasks' : 'Select all visible tasks',
+        group: 'Actions',
+        run: () => {
+          setActiveTab('workspace');
+          handleToggleSelectAllVisible();
+        },
+      },
+      {
+        id: 'group-priority',
+        label: 'Group tasks by priority',
+        group: 'Organize',
+        run: () => {
+          setActiveTab('workspace');
+          setGroupBy('priority');
+        },
+      },
+      {
+        id: 'group-tag',
+        label: 'Group tasks by tag',
+        group: 'Organize',
+        run: () => {
+          setActiveTab('workspace');
+          setGroupBy('tag');
+        },
+      },
+      {
+        id: 'group-none',
+        label: 'Clear task grouping',
+        group: 'Organize',
+        run: () => {
+          setActiveTab('workspace');
+          setGroupBy('none');
         },
       },
       {
@@ -661,6 +1277,15 @@ export function App() {
 
     if (focusedTodo) {
       items.push(
+        {
+          id: 'select-focused',
+          label: selectedIds.has(focusedTodo.id)
+            ? `Deselect "${focusedTodo.title}"`
+            : `Select "${focusedTodo.title}"`,
+          group: 'Selected Task',
+          shortcut: 'S',
+          run: () => handleToggleSelect(focusedTodo.id),
+        },
         {
           id: 'toggle-focused',
           label: focusedTodo.completed
@@ -721,6 +1346,8 @@ export function App() {
         run: () => {
           setActiveTab('workspace');
           setFilter('all');
+          setPriorityFilter('all');
+          setTagFilter(null);
           setSearchQuery('');
           setFocusedId(todo.id);
         },
@@ -731,11 +1358,15 @@ export function App() {
   }, [
     todos,
     focusedId,
+    selectedIds,
+    allVisibleSelected,
     theme,
     activeTab,
     counts.completed,
     handleFocusComposer,
     toggleTheme,
+    handleToggleSelectAllVisible,
+    handleToggleSelect,
     handleToggleCompleted,
     startEditing,
     moveFocusedByOffset,
@@ -811,12 +1442,15 @@ export function App() {
                 <div className="space-y-1">
                   {(
                     [
-                      { key: 'all', label: 'All Tasks', count: counts.total, shortcut: '1' },
-                      { key: 'active', label: 'Active', count: counts.active, shortcut: '2' },
-                      { key: 'completed', label: 'Completed', count: counts.completed, shortcut: '3' },
+                      { key: 'all', label: 'All Tasks', count: counts.total },
+                      { key: 'active', label: 'Active', count: counts.active },
+                      { key: 'upcoming', label: 'Upcoming (24h)', count: counts.upcoming },
+                      { key: 'overdue', label: 'Overdue', count: counts.overdue },
+                      { key: 'completed', label: 'Completed', count: counts.completed },
                     ] as const
                   ).map((item) => {
                     const active = filter === item.key;
+                    const isOverdueWarning = item.key === 'overdue' && item.count > 0;
                     return (
                       <button
                         key={item.key}
@@ -829,7 +1463,13 @@ export function App() {
                         }`}
                       >
                         <span>{item.label}</span>
-                        <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span
+                          className={`text-xs tabular-nums ${
+                            isOverdueWarning
+                              ? 'text-red-600 dark:text-red-400 font-medium'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
                           {item.count}
                         </span>
                       </button>
@@ -837,6 +1477,59 @@ export function App() {
                   })}
                 </div>
               </div>
+
+              {availableTags.length > 0 && (
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between px-2">
+                    <h2 className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Tags
+                    </h2>
+                    {tagFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setTagFilter(null)}
+                        className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-0.5">
+                    {availableTags.map(({ tag, count }) => {
+                      const active =
+                        tagFilter !== null &&
+                        tagFilter.toLowerCase() === tag.name.toLowerCase();
+                      const style = getTagStyle(tag.color);
+                      return (
+                        <button
+                          key={tag.name}
+                          type="button"
+                          onClick={() =>
+                            setTagFilter((prev) =>
+                              prev && prev.toLowerCase() === tag.name.toLowerCase()
+                                ? null
+                                : tag.name,
+                            )
+                          }
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-medium border border-slate-200 dark:border-slate-800'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-900/60 border border-transparent'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${style.swatchClass}`} />
+                            <span className="truncate">{tag.name}</span>
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 px-2 space-y-2">
                 <h2 className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -849,9 +1542,15 @@ export function App() {
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-sm">
-                  <span className="text-slate-600 dark:text-slate-400">Completed</span>
-                  <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
-                    {counts.completed}
+                  <span className="text-slate-600 dark:text-slate-400">Overdue</span>
+                  <span
+                    className={`font-medium tabular-nums ${
+                      counts.overdue > 0
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    {counts.overdue}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-sm">
@@ -887,21 +1586,21 @@ export function App() {
                     </kbd>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>Toggle / Edit</span>
+                    <span>Toggle / Select</span>
                     <kbd className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                      X / E
+                      X / S
                     </kbd>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span>New / Search</span>
+                    <span>Edit / New / Find</span>
                     <kbd className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                      N / /
+                      E / N / /
                     </kbd>
                   </div>
                 </div>
               </div>
 
-              {/* Collaboration & Theme Footer */}
+              {/* Collaboration, Alerts & Auth Footer */}
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 px-2 space-y-2.5">
                 <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
                   <Users className="w-3.5 h-3.5 shrink-0" />
@@ -911,6 +1610,16 @@ export function App() {
                       : 'Reconnecting live sync...'}
                   </span>
                 </div>
+
+                {notificationPermission === 'default' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRequestNotifications()}
+                    className="block text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 underline underline-offset-2"
+                  >
+                    Enable desktop reminder alerts
+                  </button>
+                )}
 
                 {currentUser ? (
                   <div className="space-y-1">
@@ -947,7 +1656,7 @@ export function App() {
                     Shared Task List
                   </h1>
                   <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                    Real-time multi-device sync with manual drag-and-drop ordering.
+                    Real-time multi-device sync, optional deadlines, and manual drag-and-drop ordering.
                   </p>
                 </div>
 
@@ -1019,12 +1728,64 @@ export function App() {
                 </div>
               )}
 
+              {/* Active Reminder Banner */}
+              {dueReminders.length > 0 && (
+                <div
+                  role="status"
+                  className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/80 rounded-xl px-4 py-3 space-y-2"
+                >
+                  {dueReminders.map((todo) => (
+                    <div
+                      key={`${todo.id}:${todo.reminderAt}`}
+                      className="flex flex-wrap items-center justify-between gap-3 text-sm"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Bell className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                        <span className="font-medium text-amber-950 dark:text-amber-100 truncate">
+                          {todo.title}
+                        </span>
+                        {todo.dueAt && (
+                          <span className="text-xs text-amber-800 dark:text-amber-300 tabular-nums shrink-0">
+                            · Due {formatTimestamp(todo.dueAt)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleCompleted(todo)}
+                          className="px-2.5 py-1 text-xs font-medium text-white bg-amber-700 hover:bg-amber-800 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          Mark Complete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSnoozeReminder(todo, 15)}
+                          className="px-2.5 py-1 text-xs font-medium text-amber-900 dark:text-amber-200 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-md hover:bg-amber-100/70 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                        >
+                          Snooze 15m
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissReminder(todo)}
+                          aria-label={`Dismiss reminder for "${todo.title}"`}
+                          className="px-2 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:text-amber-950 dark:hover:text-white transition-colors"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Compact Quick Create Composer */}
               <form
                 onSubmit={handleCreateTodo}
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2.5"
               >
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
                   <label htmlFor="new-todo-title" className="sr-only">
                     Task title
                   </label>
@@ -1036,14 +1797,35 @@ export function App() {
                     onChange={(e) => setNewTitle(e.target.value)}
                     placeholder="Quick add task... (press N)"
                     maxLength={200}
-                    className="flex-1 px-3 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
+                    className="flex-1 min-w-[180px] px-3 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
                   />
+
+                  <label htmlFor="new-todo-priority" className="sr-only">
+                    Task priority
+                  </label>
+                  <select
+                    id="new-todo-priority"
+                    value={newPriority}
+                    onChange={(e) => setNewPriority(e.target.value as TodoPriority)}
+                    className="px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600 shrink-0"
+                  >
+                    {(['urgent', 'high', 'medium', 'low'] as const).map((p) => (
+                      <option key={p} value={p}>
+                        {PRIORITY_META[p].label} priority
+                      </option>
+                    ))}
+                  </select>
+
                   <button
                     type="button"
-                    onClick={() => setShowNewNotes((prev) => !prev)}
+                    onClick={() => setShowNewDetails((prev) => !prev)}
                     className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-slate-100 dark:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
                   >
-                    {showNewNotes ? 'Hide notes' : 'Add notes'}
+                    {showNewDetails
+                      ? 'Hide details'
+                      : newTags.length > 0
+                        ? `Details (${newTags.length} ${newTags.length === 1 ? 'tag' : 'tags'})`
+                        : 'Tags & schedule'}
                   </button>
                   <button
                     type="submit"
@@ -1054,55 +1836,263 @@ export function App() {
                   </button>
                 </div>
 
-                {showNewNotes && (
-                  <div>
-                    <label htmlFor="new-todo-description" className="sr-only">
-                      Task description
-                    </label>
-                    <textarea
-                      id="new-todo-description"
-                      rows={2}
-                      value={newDescription}
-                      onChange={(e) => setNewDescription(e.target.value)}
-                      placeholder="Optional description or steps..."
-                      maxLength={5000}
-                      className="w-full px-3 py-2 text-sm text-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600 resize-y"
-                    />
+                {showNewDetails && (
+                  <div className="space-y-3 pt-1">
+                    <div>
+                      <label htmlFor="new-todo-description" className="sr-only">
+                        Task description
+                      </label>
+                      <textarea
+                        id="new-todo-description"
+                        rows={2}
+                        value={newDescription}
+                        onChange={(e) => setNewDescription(e.target.value)}
+                        placeholder="Optional description or steps..."
+                        maxLength={5000}
+                        className="w-full px-3 py-2 text-sm text-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600 resize-y"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="new-todo-tags"
+                        className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                      >
+                        Tags (optional)
+                      </label>
+                      <TagEditor
+                        inputId="new-todo-tags"
+                        tags={newTags}
+                        onChange={setNewTags}
+                        availableTags={allTagItems}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="new-todo-due"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Due date (optional)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            id="new-todo-due"
+                            type="datetime-local"
+                            value={newDueAt}
+                            onChange={(e) => setNewDueAt(e.target.value)}
+                            className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
+                          />
+                          {newDueAt && (
+                            <button
+                              type="button"
+                              onClick={() => setNewDueAt('')}
+                              className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="new-todo-reminder"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Reminder (optional)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            id="new-todo-reminder"
+                            type="datetime-local"
+                            value={newReminderAt}
+                            onChange={(e) => setNewReminderAt(e.target.value)}
+                            className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
+                          />
+                          {newReminderAt && (
+                            <button
+                              type="button"
+                              onClick={() => setNewReminderAt('')}
+                              className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
               </form>
 
-              {/* Search & Bulk Actions Toolbar */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-                <div className="relative flex-1">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    ref={searchInputRef}
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter tasks... (press /)"
-                    aria-label="Search tasks"
-                    className="w-full pl-9 pr-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
+              {/* Search, Grouping, Sorting & Priority Filter Bar */}
+              <div className="space-y-2.5">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      ref={searchInputRef}
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter tasks or tags... (press /)"
+                      aria-label="Search tasks"
+                      className="w-full pl-9 pr-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600"
+                    />
+                  </div>
+
+                  {counts.completed > 0 && (
+                    <button
+                      type="button"
+                      disabled={clearingCompleted}
+                      onClick={handleClearCompleted}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {clearingCompleted
+                        ? 'Clearing...'
+                        : `Clear Completed (${counts.completed})`}
+                    </button>
+                  )}
                 </div>
 
-                {counts.completed > 0 && (
-                  <button
-                    type="button"
-                    disabled={clearingCompleted}
-                    onClick={handleClearCompleted}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {clearingCompleted
-                      ? 'Clearing...'
-                      : `Clear Completed (${counts.completed})`}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1">
+                      <Layers className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <label htmlFor="group-by-select" className="text-xs text-slate-500 dark:text-slate-400">
+                        Group:
+                      </label>
+                      <select
+                        id="group-by-select"
+                        value={groupBy}
+                        onChange={(e) => setGroupBy(e.target.value as TodoGroupBy)}
+                        className="text-xs font-medium text-slate-800 dark:text-slate-200 bg-transparent focus:outline-none"
+                      >
+                        <option value="none" className="dark:bg-slate-900">None</option>
+                        <option value="priority" className="dark:bg-slate-900">Priority</option>
+                        <option value="tag" className="dark:bg-slate-900">Tag</option>
+                        <option value="status" className="dark:bg-slate-900">Status</option>
+                      </select>
+                    </div>
+
+                    <div className="inline-flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1">
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <label htmlFor="sort-by-select" className="text-xs text-slate-500 dark:text-slate-400">
+                        Sort:
+                      </label>
+                      <select
+                        id="sort-by-select"
+                        value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value as TodoSortBy)}
+                        className="text-xs font-medium text-slate-800 dark:text-slate-200 bg-transparent focus:outline-none"
+                      >
+                        <option value="manual" className="dark:bg-slate-900">Manual order</option>
+                        <option value="priority" className="dark:bg-slate-900">Priority</option>
+                        <option value="dueDate" className="dark:bg-slate-900">Due date</option>
+                        <option value="newest" className="dark:bg-slate-900">Newest</option>
+                      </select>
+                    </div>
+
+                    <div className="inline-flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1">
+                      <label htmlFor="priority-filter-select" className="text-xs text-slate-500 dark:text-slate-400">
+                        Priority:
+                      </label>
+                      <select
+                        id="priority-filter-select"
+                        value={priorityFilter}
+                        onChange={(e) =>
+                          setPriorityFilter(e.target.value as TodoPriority | 'all')
+                        }
+                        className="text-xs font-medium text-slate-800 dark:text-slate-200 bg-transparent focus:outline-none"
+                      >
+                        <option value="all" className="dark:bg-slate-900">All</option>
+                        <option value="urgent" className="dark:bg-slate-900">Urgent</option>
+                        <option value="high" className="dark:bg-slate-900">High</option>
+                        <option value="medium" className="dark:bg-slate-900">Medium</option>
+                        <option value="low" className="dark:bg-slate-900">Low</option>
+                      </select>
+                    </div>
+
+                    {tagFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setTagFilter(null)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/80 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
+                      >
+                        <Tag className="w-3 h-3" />
+                        <span>Tag: {tagFilter}</span>
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {(priorityFilter !== 'all' ||
+                    tagFilter !== null ||
+                    groupBy !== 'none' ||
+                    sortBy !== 'manual') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPriorityFilter('all');
+                        setTagFilter(null);
+                        setGroupBy('none');
+                        setSortBy('manual');
+                      }}
+                      className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 underline underline-offset-2 whitespace-nowrap"
+                    >
+                      Reset view
+                    </button>
+                  )}
+                </div>
               </div>
 
+              {/* Multi-Select Batch Toolbar */}
+              <BatchActionBar
+                selectedCount={selectedIds.size}
+                allVisibleSelected={allVisibleSelected}
+                busy={batchBusy}
+                availableTags={allTagItems}
+                onToggleSelectAllVisible={handleToggleSelectAllVisible}
+                onClearSelection={handleClearSelection}
+                onBatchComplete={() => void runBatchAction({ action: 'complete' })}
+                onBatchReopen={() => void runBatchAction({ action: 'reopen' })}
+                onBatchPriority={(priority) =>
+                  void runBatchAction({ action: 'priority', priority })
+                }
+                onBatchAddTag={(tag) =>
+                  void runBatchAction({ action: 'add-tag', tag })
+                }
+                onBatchDelete={() => void runBatchAction({ action: 'delete' })}
+              />
+
               {/* Compact Keyboard-First Task List */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
+                {!loading && filteredTodos.length > 0 && (
+                  <div className="px-4 py-2 bg-slate-50/70 dark:bg-slate-950/40 flex items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+                    <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={handleToggleSelectAllVisible}
+                        aria-label="Select all visible tasks"
+                        className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600 cursor-pointer"
+                      />
+                      <span className="tabular-nums font-medium text-slate-600 dark:text-slate-300">
+                        {filteredTodos.length}{' '}
+                        {filteredTodos.length === 1 ? 'task' : 'tasks'}
+                      </span>
+                    </label>
+
+                    <span className="text-[11px] tabular-nums">
+                      {sortBy === 'manual' && groupBy === 'none'
+                        ? 'Drag or Alt+Up/Down to reorder'
+                        : `Grouped by ${groupBy === 'none' ? 'list' : groupBy} · Sorted by ${sortBy}`}
+                    </span>
+                  </div>
+                )}
+
                 {loading ? (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800" aria-busy="true">
                     {[1, 2, 3].map((idx) => (
@@ -1123,7 +2113,7 @@ export function App() {
                     <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
                       {todos.length === 0
                         ? 'Create your first task above to start collaborating in real time.'
-                        : 'Try clearing your search query or switching back to All Tasks.'}
+                        : 'Try clearing your search, priority, or tag filters.'}
                     </p>
                     <div className="pt-1">
                       {todos.length === 0 ? (
@@ -1139,6 +2129,8 @@ export function App() {
                           type="button"
                           onClick={() => {
                             setFilter('all');
+                            setPriorityFilter('all');
+                            setTagFilter(null);
                             setSearchQuery('');
                           }}
                           className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
@@ -1149,219 +2141,462 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  filteredTodos.map((todo) => {
-                    const isEditing = editingId === todo.id;
-                    const isSaving = savingId === todo.id;
-                    const isDeleting = deletingId === todo.id;
-                    const isFocused = focusedId === todo.id;
-                    const isDragTarget = dragOverId === todo.id && draggedId !== todo.id;
-
-                    return (
-                      <div
-                        key={todo.id}
-                        draggable={!isEditing}
-                        onDragStart={(e) => {
-                          setDraggedId(todo.id);
-                          e.dataTransfer.effectAllowed = 'move';
-                          e.dataTransfer.setData('text/plain', String(todo.id));
-                        }}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = 'move';
-                          if (dragOverId !== todo.id) {
-                            setDragOverId(todo.id);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const sourceId = draggedId;
-                          setDraggedId(null);
-                          setDragOverId(null);
-                          if (sourceId !== null && sourceId !== todo.id) {
-                            moveItemRelative(sourceId, todo.id);
-                          }
-                        }}
-                        onDragEnd={() => {
-                          setDraggedId(null);
-                          setDragOverId(null);
-                        }}
-                        onClick={() => setFocusedId(todo.id)}
-                        className={`px-4 py-2.5 transition-colors ${
-                          isDragTarget
-                            ? 'border-t-2 border-t-blue-600 bg-blue-50/50 dark:bg-blue-950/30'
-                            : ''
-                        } ${
-                          isFocused
-                            ? 'bg-slate-50/90 dark:bg-slate-800/50 ring-1 ring-inset ring-blue-600/35 dark:ring-blue-500/40'
-                            : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
-                        } ${draggedId === todo.id ? 'opacity-50' : ''}`}
-                      >
-                        {isEditing ? (
-                          <div className="space-y-2.5 py-1">
-                            <div>
-                              <label
-                                htmlFor={`edit-title-${todo.id}`}
-                                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                              >
-                                Title
-                              </label>
-                              <input
-                                id={`edit-title-${todo.id}`}
-                                type="text"
-                                autoFocus
-                                value={editTitle}
-                                onChange={(e) => setEditTitle(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !e.shiftKey) {
-                                    e.preventDefault();
-                                    void handleSaveEdit(todo.id);
-                                  }
-                                }}
-                                maxLength={200}
-                                className="w-full px-3 py-1.5 text-sm font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
-                              />
-                            </div>
-                            <div>
-                              <label
-                                htmlFor={`edit-desc-${todo.id}`}
-                                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                              >
-                                Description
-                              </label>
-                              <textarea
-                                id={`edit-desc-${todo.id}`}
-                                rows={2}
-                                value={editDescription}
-                                onChange={(e) => setEditDescription(e.target.value)}
-                                maxLength={5000}
-                                className="w-full px-3 py-1.5 text-sm text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
-                              />
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={isSaving || !editTitle.trim()}
-                                onClick={() => void handleSaveEdit(todo.id)}
-                                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 dark:bg-blue-600 rounded-lg hover:bg-slate-800 dark:hover:bg-blue-500 disabled:opacity-50 transition-colors"
-                              >
-                                {isSaving ? 'Saving...' : 'Save'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isSaving}
-                                onClick={cancelEditing}
-                                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="flex items-start gap-2">
-                            <span
-                              title="Drag to reorder"
-                              aria-hidden="true"
-                              className="mt-1.5 text-slate-400 dark:text-slate-600 hover:text-slate-600 dark:hover:text-slate-400 cursor-grab active:cursor-grabbing shrink-0"
-                            >
-                              <GripVertical className="w-4 h-4" />
-                            </span>
-
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleToggleCompleted(todo);
-                              }}
-                              aria-label={
-                                todo.completed
-                                  ? `Mark "${todo.title}" as active`
-                                  : `Mark "${todo.title}" as complete`
-                              }
-                              aria-pressed={todo.completed}
-                              className="w-8 h-8 flex items-center justify-center rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                            >
+                  groupedTodos.map((group) => (
+                    <React.Fragment key={group.key}>
+                      {groupBy !== 'none' && (
+                        <div className="px-4 py-2 bg-slate-50 dark:bg-slate-950/70 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          <span className="inline-flex items-center gap-2">
+                            {group.dotClass && (
+                              <span className={`w-2 h-2 rounded-full ${group.dotClass}`} />
+                            )}
+                            {group.tagColor && (
                               <span
-                                className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
-                                  todo.completed
-                                    ? 'bg-emerald-600 border-emerald-600 text-white'
-                                    : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-transparent hover:border-slate-400 dark:hover:border-slate-500'
-                                }`}
-                              >
-                                <Check className="w-3 h-3 stroke-[2.5]" />
-                              </span>
-                            </button>
+                                className={`w-2 h-2 rounded-full ${getTagStyle(group.tagColor).swatchClass}`}
+                              />
+                            )}
+                            <span>{group.label}</span>
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400 font-normal tabular-nums">
+                            {group.items.length}
+                          </span>
+                        </div>
+                      )}
 
-                            <div className="flex-1 min-w-0 pt-0.5">
-                              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                                <span
-                                  className={`text-sm font-medium leading-snug break-words ${
-                                    todo.completed
-                                      ? 'line-through text-slate-400 dark:text-slate-500'
-                                      : 'text-slate-900 dark:text-slate-100'
-                                  }`}
-                                >
-                                  {todo.title}
-                                </span>
-                                <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
-                                  <span className="font-mono">#{todo.id}</span>
-                                  <span className="mx-1.5" aria-hidden="true">·</span>
-                                  <span
-                                    className={
-                                      todo.completed
-                                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                        : ''
-                                    }
+                      {group.items.map((todo) => {
+                        const isEditing = editingId === todo.id;
+                        const isSaving = savingId === todo.id;
+                        const isDeleting = deletingId === todo.id;
+                        const isFocused = focusedId === todo.id;
+                        const isSelected = selectedIds.has(todo.id);
+                        const canDrag =
+                          !isEditing && sortBy === 'manual' && groupBy === 'none';
+                        const isDragTarget =
+                          canDrag && dragOverId === todo.id && draggedId !== todo.id;
+                        const deadline = getDeadlineInfo(todo, nowMs);
+                        const priorityMeta = PRIORITY_META[todo.priority];
+                        const reminderDue =
+                          !todo.completed &&
+                          todo.reminderAt !== null &&
+                          new Date(todo.reminderAt).getTime() <= nowMs;
+
+                        return (
+                          <div
+                            key={`${group.key}-${todo.id}`}
+                            draggable={canDrag}
+                            onDragStart={(e) => {
+                              if (!canDrag) return;
+                              setDraggedId(todo.id);
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', String(todo.id));
+                            }}
+                            onDragOver={(e) => {
+                              if (!canDrag) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = 'move';
+                              if (dragOverId !== todo.id) {
+                                setDragOverId(todo.id);
+                              }
+                            }}
+                            onDrop={(e) => {
+                              if (!canDrag) return;
+                              e.preventDefault();
+                              const sourceId = draggedId;
+                              setDraggedId(null);
+                              setDragOverId(null);
+                              if (sourceId !== null && sourceId !== todo.id) {
+                                moveItemRelative(sourceId, todo.id);
+                              }
+                            }}
+                            onDragEnd={() => {
+                              setDraggedId(null);
+                              setDragOverId(null);
+                            }}
+                            onClick={() => setFocusedId(todo.id)}
+                            className={`px-4 py-2.5 transition-colors ${
+                              isDragTarget
+                                ? 'border-t-2 border-t-blue-600 bg-blue-50/50 dark:bg-blue-950/30'
+                                : ''
+                            } ${
+                              isSelected
+                                ? 'bg-blue-50/60 dark:bg-blue-950/25'
+                                : isFocused
+                                  ? 'bg-slate-50/90 dark:bg-slate-800/50 ring-1 ring-inset ring-blue-600/35 dark:ring-blue-500/40'
+                                  : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
+                            } ${draggedId === todo.id ? 'opacity-50' : ''}`}
+                          >
+                            {isEditing ? (
+                              <div className="space-y-3 py-1">
+                                <div className="grid grid-cols-1 sm:grid-cols-[1fr_170px] gap-2.5">
+                                  <div>
+                                    <label
+                                      htmlFor={`edit-title-${todo.id}`}
+                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                    >
+                                      Title
+                                    </label>
+                                    <input
+                                      id={`edit-title-${todo.id}`}
+                                      type="text"
+                                      autoFocus
+                                      value={editTitle}
+                                      onChange={(e) => setEditTitle(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !e.shiftKey) {
+                                          e.preventDefault();
+                                          void handleSaveEdit(todo.id);
+                                        }
+                                      }}
+                                      maxLength={200}
+                                      className="w-full px-3 py-1.5 text-sm font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label
+                                      htmlFor={`edit-priority-${todo.id}`}
+                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                    >
+                                      Priority
+                                    </label>
+                                    <select
+                                      id={`edit-priority-${todo.id}`}
+                                      value={editPriority}
+                                      onChange={(e) =>
+                                        setEditPriority(e.target.value as TodoPriority)
+                                      }
+                                      className="w-full px-2.5 py-1.5 text-sm text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
+                                    >
+                                      {(['urgent', 'high', 'medium', 'low'] as const).map(
+                                        (p) => (
+                                          <option key={p} value={p}>
+                                            {PRIORITY_META[p].label}
+                                          </option>
+                                        ),
+                                      )}
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`edit-desc-${todo.id}`}
+                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                                   >
-                                    {todo.completed ? 'Completed' : 'Active'}
-                                  </span>
-                                  <span className="mx-1.5" aria-hidden="true">·</span>
-                                  <span>{formatTimestamp(todo.updatedAt)}</span>
-                                </span>
+                                    Description
+                                  </label>
+                                  <textarea
+                                    id={`edit-desc-${todo.id}`}
+                                    rows={2}
+                                    value={editDescription}
+                                    onChange={(e) => setEditDescription(e.target.value)}
+                                    maxLength={5000}
+                                    className="w-full px-3 py-1.5 text-sm text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`edit-tags-${todo.id}`}
+                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                  >
+                                    Tags
+                                  </label>
+                                  <TagEditor
+                                    inputId={`edit-tags-${todo.id}`}
+                                    tags={editTags}
+                                    onChange={setEditTags}
+                                    availableTags={allTagItems}
+                                  />
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div>
+                                    <label
+                                      htmlFor={`edit-due-${todo.id}`}
+                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                    >
+                                      Due date
+                                    </label>
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        id={`edit-due-${todo.id}`}
+                                        type="datetime-local"
+                                        value={editDueAt}
+                                        onChange={(e) => setEditDueAt(e.target.value)}
+                                        className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
+                                      />
+                                      {editDueAt && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditDueAt('')}
+                                          className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                                        >
+                                          Clear
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <label
+                                      htmlFor={`edit-reminder-${todo.id}`}
+                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                    >
+                                      Reminder
+                                    </label>
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        id={`edit-reminder-${todo.id}`}
+                                        type="datetime-local"
+                                        value={editReminderAt}
+                                        onChange={(e) => setEditReminderAt(e.target.value)}
+                                        className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
+                                      />
+                                      {editReminderAt && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditReminderAt('')}
+                                          className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                                        >
+                                          Clear
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isSaving || !editTitle.trim()}
+                                    onClick={() => void handleSaveEdit(todo.id)}
+                                    className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 dark:bg-blue-600 rounded-lg hover:bg-slate-800 dark:hover:bg-blue-500 disabled:opacity-50 transition-colors"
+                                  >
+                                    {isSaving ? 'Saving...' : 'Save'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSaving}
+                                    onClick={cancelEditing}
+                                    className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
                               </div>
+                            ) : (
+                              <div className="flex items-start gap-2">
+                                <div className="pt-2 shrink-0 flex items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleSelect(todo.id, e.shiftKey);
+                                    }}
+                                    onChange={() => {}}
+                                    aria-label={`Select "${todo.title}"`}
+                                    className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600 cursor-pointer"
+                                  />
+                                  {canDrag && (
+                                    <span
+                                      title="Drag to reorder"
+                                      aria-hidden="true"
+                                      className="text-slate-400 dark:text-slate-600 hover:text-slate-600 dark:hover:text-slate-400 cursor-grab active:cursor-grabbing"
+                                    >
+                                      <GripVertical className="w-4 h-4" />
+                                    </span>
+                                  )}
+                                </div>
 
-                              {todo.description && (
-                                <p
-                                  className={`mt-0.5 text-xs leading-relaxed break-words ${
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleToggleCompleted(todo);
+                                  }}
+                                  aria-label={
                                     todo.completed
-                                      ? 'text-slate-400 dark:text-slate-500'
-                                      : 'text-slate-600 dark:text-slate-400'
-                                  }`}
+                                      ? `Mark "${todo.title}" as active`
+                                      : `Mark "${todo.title}" as complete`
+                                  }
+                                  aria-pressed={todo.completed}
+                                  className="w-8 h-8 flex items-center justify-center rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                                 >
-                                  {todo.description}
-                                </p>
-                              )}
-                            </div>
+                                  <span
+                                    className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                                      todo.completed
+                                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-transparent hover:border-slate-400 dark:hover:border-slate-500'
+                                    }`}
+                                  >
+                                    <Check className="w-3 h-3 stroke-[2.5]" />
+                                  </span>
+                                </button>
 
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  startEditing(todo);
-                                }}
-                                aria-label={`Edit "${todo.title}"`}
-                                className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isDeleting}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteTodo(todo.id);
-                                }}
-                                aria-label={`Delete "${todo.title}"`}
-                                className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors disabled:opacity-50"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                                <div className="flex-1 min-w-0 pt-0.5">
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                    <span
+                                      className={`text-sm font-medium leading-snug break-words ${
+                                        todo.completed
+                                          ? 'line-through text-slate-400 dark:text-slate-500'
+                                          : 'text-slate-900 dark:text-slate-100'
+                                      }`}
+                                    >
+                                      {todo.title}
+                                    </span>
+
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${priorityMeta.badgeClass}`}
+                                    >
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full ${priorityMeta.dotClass}`}
+                                      />
+                                      {priorityMeta.label}
+                                    </span>
+
+                                    {deadline && deadline.status === 'overdue' && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-900/80 tabular-nums whitespace-nowrap">
+                                        <AlertCircle className="w-3 h-3 shrink-0" />
+                                        {deadline.label}
+                                      </span>
+                                    )}
+
+                                    {deadline && deadline.status === 'upcoming' && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-900/80 tabular-nums whitespace-nowrap">
+                                        <Clock className="w-3 h-3 shrink-0" />
+                                        {deadline.label}
+                                      </span>
+                                    )}
+
+                                    {deadline && deadline.status === 'scheduled' && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
+                                        <Calendar className="w-3 h-3 shrink-0" />
+                                        {deadline.label}
+                                      </span>
+                                    )}
+
+                                    {!todo.completed && todo.reminderAt && (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border tabular-nums whitespace-nowrap ${
+                                          reminderDue
+                                            ? 'text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-900/80'
+                                            : 'text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                                        }`}
+                                      >
+                                        <Bell className="w-3 h-3 shrink-0" />
+                                        {reminderDue
+                                          ? `Reminder active · ${formatTimestamp(todo.reminderAt)}`
+                                          : `Remind ${formatTimestamp(todo.reminderAt)}`}
+                                      </span>
+                                    )}
+
+                                    <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                                      <span className="font-mono">#{todo.id}</span>
+                                      <span className="mx-1.5" aria-hidden="true">·</span>
+                                      <span
+                                        className={
+                                          todo.completed
+                                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                            : ''
+                                        }
+                                      >
+                                        {todo.completed ? 'Completed' : 'Active'}
+                                      </span>
+                                      {deadline && deadline.status === 'completed' && (
+                                        <>
+                                          <span className="mx-1.5" aria-hidden="true">·</span>
+                                          <span>{deadline.label}</span>
+                                        </>
+                                      )}
+                                      <span className="mx-1.5" aria-hidden="true">·</span>
+                                      <span>{formatTimestamp(todo.updatedAt)}</span>
+                                    </span>
+                                  </div>
+
+                                  {todo.description && (
+                                    <p
+                                      className={`mt-0.5 text-xs leading-relaxed break-words ${
+                                        todo.completed
+                                          ? 'text-slate-400 dark:text-slate-500'
+                                          : 'text-slate-600 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      {todo.description}
+                                    </p>
+                                  )}
+
+                                  {todo.tags.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                      {todo.tags.map((tag) => {
+                                        const style = getTagStyle(tag.color);
+                                        const activeTag =
+                                          tagFilter !== null &&
+                                          tagFilter.toLowerCase() === tag.name.toLowerCase();
+                                        return (
+                                          <button
+                                            key={tag.name}
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setTagFilter((prev) =>
+                                                prev &&
+                                                prev.toLowerCase() ===
+                                                  tag.name.toLowerCase()
+                                                  ? null
+                                                  : tag.name,
+                                              );
+                                            }}
+                                            title={`Filter by tag "${tag.name}"`}
+                                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${style.chipClass} ${
+                                              activeTag
+                                                ? 'ring-1 ring-slate-900 dark:ring-white'
+                                                : ''
+                                            }`}
+                                          >
+                                            <span
+                                              className={`w-1.5 h-1.5 rounded-full ${style.swatchClass}`}
+                                            />
+                                            {tag.name}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      startEditing(todo);
+                                    }}
+                                    aria-label={`Edit "${todo.title}"`}
+                                    className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleDeleteTodo(todo.id);
+                                    }}
+                                    aria-label={`Delete "${todo.title}"`}
+                                    className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })
+                        );
+                      })}
+                    </React.Fragment>
+                  ))
                 )}
               </div>
             </section>
@@ -1374,6 +2609,7 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
         commands={commands}
       />
+      <ConfettiBurst burstKey={confettiBurstKey} />
     </div>
   );
 }
