@@ -1,6 +1,14 @@
 import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, lt, lte, min, or } from 'drizzle-orm';
 import { db } from './index.ts';
-import { todos, users, type TagColor, type TodoPriority, type TodoRecord, type TodoTag } from './schema.ts';
+import {
+  todos,
+  users,
+  type TagColor,
+  type TodoLink,
+  type TodoPriority,
+  type TodoRecord,
+  type TodoTag,
+} from './schema.ts';
 
 export const VALID_PRIORITIES: readonly TodoPriority[] = ['urgent', 'high', 'medium', 'low'];
 export const VALID_TAG_COLORS: readonly TagColor[] = [
@@ -19,6 +27,7 @@ export interface TodoDto {
   completed: boolean;
   priority: TodoPriority;
   tags: TodoTag[];
+  links: TodoLink[];
   position: number;
   dueAt: string | null;
   reminderAt: string | null;
@@ -63,6 +72,34 @@ function normalizeTags(raw: unknown): TodoTag[] {
   return normalized;
 }
 
+function normalizeLinks(raw: unknown): TodoLink[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const normalized: TodoLink[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as { url?: unknown; label?: unknown };
+    if (typeof candidate.url !== 'string') continue;
+    const trimmedUrl = candidate.url.trim().slice(0, 2048);
+    if (!trimmedUrl) continue;
+    try {
+      const parsed = new URL(trimmedUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      if (!parsed.hostname) continue;
+      const safeUrl = parsed.toString();
+      if (seen.has(safeUrl)) continue;
+      seen.add(safeUrl);
+      const label =
+        typeof candidate.label === 'string' ? candidate.label.trim().slice(0, 60) : '';
+      normalized.push({ url: safeUrl, label });
+      if (normalized.length >= 8) break;
+    } catch {
+      continue;
+    }
+  }
+  return normalized;
+}
+
 export function serializeTodo(row: TodoRecord): TodoDto {
   return {
     id: row.id,
@@ -71,6 +108,7 @@ export function serializeTodo(row: TodoRecord): TodoDto {
     completed: row.completed,
     priority: normalizePriority(row.priority),
     tags: normalizeTags(row.tags),
+    links: normalizeLinks(row.links),
     position: row.position,
     dueAt: row.dueAt ? row.dueAt.toISOString() : null,
     reminderAt: row.reminderAt ? row.reminderAt.toISOString() : null,
@@ -181,6 +219,7 @@ export async function createTodo(input: {
   completed?: boolean;
   priority?: TodoPriority;
   tags?: TodoTag[];
+  links?: TodoLink[];
   dueAt?: Date | null;
   reminderAt?: Date | null;
   authorUid?: string | null;
@@ -199,6 +238,7 @@ export async function createTodo(input: {
         completed: input.completed ?? false,
         priority: input.priority ?? 'medium',
         tags: input.tags ?? [],
+        links: input.links ?? [],
         position: nextPosition,
         dueAt: input.dueAt ?? null,
         reminderAt: input.reminderAt ?? null,
@@ -222,6 +262,7 @@ export async function updateTodo(
     completed?: boolean;
     priority?: TodoPriority;
     tags?: TodoTag[];
+    links?: TodoLink[];
     dueAt?: Date | null;
     reminderAt?: Date | null;
   },
@@ -235,6 +276,7 @@ export async function updateTodo(
     if (patch.completed !== undefined) updateValues.completed = patch.completed;
     if (patch.priority !== undefined) updateValues.priority = patch.priority;
     if (patch.tags !== undefined) updateValues.tags = patch.tags;
+    if (patch.links !== undefined) updateValues.links = patch.links;
     if (patch.dueAt !== undefined) updateValues.dueAt = patch.dueAt;
     if (patch.reminderAt !== undefined) updateValues.reminderAt = patch.reminderAt;
 

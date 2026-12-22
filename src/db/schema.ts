@@ -8,6 +8,11 @@ export interface TodoTag {
   color: TagColor;
 }
 
+export interface TodoLink {
+  url: string;
+  label: string;
+}
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
@@ -23,6 +28,7 @@ export const todos = pgTable('todos', {
   completed: boolean('completed').notNull().default(false),
   priority: text('priority').notNull().default('medium'),
   tags: jsonb('tags').$type<TodoTag[]>().notNull().default([]),
+  links: jsonb('links').$type<TodoLink[]>().notNull().default([]),
   position: integer('position').notNull().default(0),
   dueAt: timestamp('due_at'),
   reminderAt: timestamp('reminder_at'),

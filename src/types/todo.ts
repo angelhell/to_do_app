@@ -6,6 +6,11 @@ export interface TodoTag {
   color: TagColor;
 }
 
+export interface TodoLink {
+  url: string;
+  label: string;
+}
+
 export interface Todo {
   id: number;
   title: string;
@@ -13,6 +18,7 @@ export interface Todo {
   completed: boolean;
   priority: TodoPriority;
   tags: TodoTag[];
+  links: TodoLink[];
   position: number;
   dueAt: string | null;
   reminderAt: string | null;

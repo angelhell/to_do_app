@@ -31,7 +31,7 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'create',
     method: 'POST',
     path: '/api/todos',
-    summary: 'Create a task with priority, color-coded tags, dueAt, and reminderAt',
+    summary: 'Create a task with priority, color-coded tags, reference links, dueAt, and reminderAt',
     defaultTarget: '/api/todos',
     defaultBody: JSON.stringify(
       {
@@ -41,6 +41,9 @@ const ENDPOINTS: EndpointDef[] = [
         tags: [
           { name: 'api', color: 'blue' },
           { name: 'review', color: 'emerald' },
+        ],
+        links: [
+          { url: 'https://developer.mozilla.org/en-US/docs/Web/API', label: 'MDN Web APIs' },
         ],
         dueAt: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
         reminderAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
@@ -53,7 +56,7 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'update',
     method: 'PATCH',
     path: '/api/todos/:id',
-    summary: 'Update title, description, completed, priority, tags, dueAt, or reminderAt',
+    summary: 'Update title, description, completed, priority, tags, links, dueAt, or reminderAt',
     defaultTarget: '/api/todos/1',
     defaultBody: JSON.stringify(
       {

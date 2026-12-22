@@ -8,6 +8,7 @@ import {
   Check,
   Clock,
   Command,
+  ExternalLink,
   GripVertical,
   Layers,
   Moon,
@@ -22,11 +23,12 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, auth, logOut, signInWithGoogle } from './lib/firebase.ts';
-import { PRIORITY_META, PRIORITY_ORDER, getTagStyle } from './lib/taskMeta.ts';
+import { PRIORITY_META, PRIORITY_ORDER, getLinkPreview, getTagStyle } from './lib/taskMeta.ts';
 import { ApiReference } from './components/ApiReference.tsx';
 import { BatchActionBar } from './components/BatchActionBar.tsx';
 import { CommandPalette, type CommandItem } from './components/CommandPalette.tsx';
 import { ConfettiBurst } from './components/ConfettiBurst.tsx';
+import { LinkEditor, LinkKindIcon } from './components/LinkEditor.tsx';
 import { TagEditor } from './components/TagEditor.tsx';
 import type {
   ActiveTab,
@@ -36,6 +38,7 @@ import type {
   Todo,
   TodoFilter,
   TodoGroupBy,
+  TodoLink,
   TodoPriority,
   TodoSortBy,
   TodoTag,
@@ -160,6 +163,7 @@ export function App() {
   const [newDescription, setNewDescription] = useState<string>('');
   const [newPriority, setNewPriority] = useState<TodoPriority>('medium');
   const [newTags, setNewTags] = useState<TodoTag[]>([]);
+  const [newLinks, setNewLinks] = useState<TodoLink[]>([]);
   const [newDueAt, setNewDueAt] = useState<string>('');
   const [newReminderAt, setNewReminderAt] = useState<string>('');
   const [showNewDetails, setShowNewDetails] = useState<boolean>(false);
@@ -192,6 +196,7 @@ export function App() {
   const [editDescription, setEditDescription] = useState<string>('');
   const [editPriority, setEditPriority] = useState<TodoPriority>('medium');
   const [editTags, setEditTags] = useState<TodoTag[]>([]);
+  const [editLinks, setEditLinks] = useState<TodoLink[]>([]);
   const [editDueAt, setEditDueAt] = useState<string>('');
   const [editReminderAt, setEditReminderAt] = useState<string>('');
   const [savingId, setSavingId] = useState<number | null>(null);
@@ -513,7 +518,13 @@ export function App() {
         const matchesTitle = todo.title.toLowerCase().includes(q);
         const matchesDescription = todo.description.toLowerCase().includes(q);
         const matchesTag = todo.tags.some((t) => t.name.toLowerCase().includes(q));
-        if (!matchesTitle && !matchesDescription && !matchesTag) return false;
+        const matchesLink = todo.links.some(
+          (l) =>
+            l.label.toLowerCase().includes(q) || l.url.toLowerCase().includes(q),
+        );
+        if (!matchesTitle && !matchesDescription && !matchesTag && !matchesLink) {
+          return false;
+        }
       }
       return true;
     });
@@ -683,6 +694,7 @@ export function App() {
           description: newDescription.trim(),
           priority: newPriority,
           tags: newTags,
+          links: newLinks,
           dueAt: fromLocalDatetimeInput(newDueAt),
           reminderAt: fromLocalDatetimeInput(newReminderAt),
         }),
@@ -700,6 +712,7 @@ export function App() {
       setNewDescription('');
       setNewPriority('medium');
       setNewTags([]);
+      setNewLinks([]);
       setNewDueAt('');
       setNewReminderAt('');
       setShowNewDetails(false);
@@ -772,6 +785,7 @@ export function App() {
     setEditDescription(todo.description);
     setEditPriority(todo.priority);
     setEditTags(todo.tags);
+    setEditLinks(todo.links);
     setEditDueAt(toLocalDatetimeInput(todo.dueAt));
     setEditReminderAt(toLocalDatetimeInput(todo.reminderAt));
     setFocusedId(todo.id);
@@ -783,6 +797,7 @@ export function App() {
     setEditDescription('');
     setEditPriority('medium');
     setEditTags([]);
+    setEditLinks([]);
     setEditDueAt('');
     setEditReminderAt('');
   }, []);
@@ -805,6 +820,7 @@ export function App() {
           description: editDescription.trim(),
           priority: editPriority,
           tags: editTags,
+          links: editLinks,
           dueAt: fromLocalDatetimeInput(editDueAt),
           reminderAt: fromLocalDatetimeInput(editReminderAt),
         }),
@@ -1823,9 +1839,9 @@ export function App() {
                   >
                     {showNewDetails
                       ? 'Hide details'
-                      : newTags.length > 0
-                        ? `Details (${newTags.length} ${newTags.length === 1 ? 'tag' : 'tags'})`
-                        : 'Tags & schedule'}
+                      : newTags.length + newLinks.length > 0
+                        ? `Details (${newTags.length + newLinks.length})`
+                        : 'Tags, links & schedule'}
                   </button>
                   <button
                     type="submit"
@@ -1865,6 +1881,20 @@ export function App() {
                         tags={newTags}
                         onChange={setNewTags}
                         availableTags={allTagItems}
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="new-todo-links"
+                        className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                      >
+                        Reference links (optional)
+                      </label>
+                      <LinkEditor
+                        inputId="new-todo-links"
+                        links={newLinks}
+                        onChange={setNewLinks}
                       />
                     </div>
 
@@ -2309,6 +2339,20 @@ export function App() {
                                   />
                                 </div>
 
+                                <div>
+                                  <label
+                                    htmlFor={`edit-links-${todo.id}`}
+                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                                  >
+                                    Reference links
+                                  </label>
+                                  <LinkEditor
+                                    inputId={`edit-links-${todo.id}`}
+                                    links={editLinks}
+                                    onChange={setEditLinks}
+                                  />
+                                </div>
+
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                   <div>
                                     <label
@@ -2559,6 +2603,37 @@ export function App() {
                                             />
                                             {tag.name}
                                           </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  {todo.links.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                      {todo.links.map((link) => {
+                                        const preview = getLinkPreview(link);
+                                        if (!preview) return null;
+                                        return (
+                                          <a
+                                            key={preview.href}
+                                            href={preview.href}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            title={preview.href}
+                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors max-w-full"
+                                          >
+                                            <LinkKindIcon kind={preview.kind} />
+                                            <span className="truncate max-w-[180px]">
+                                              {preview.primaryText}
+                                            </span>
+                                            {preview.secondaryText && (
+                                              <span className="text-slate-400 dark:text-slate-500 truncate max-w-[140px]">
+                                                · {preview.secondaryText}
+                                              </span>
+                                            )}
+                                            <ExternalLink className="w-3 h-3 shrink-0 text-slate-400 dark:text-slate-500" />
+                                          </a>
                                         );
                                       })}
                                     </div>

@@ -1,4 +1,4 @@
-import type { TagColor, TodoPriority } from '../types/todo.ts';
+import type { TagColor, TodoLink, TodoPriority } from '../types/todo.ts';
 
 export const PRIORITY_ORDER: Record<TodoPriority, number> = {
   urgent: 0,
@@ -93,4 +93,98 @@ export const TAG_COLORS: readonly {
 
 export function getTagStyle(color: TagColor) {
   return TAG_COLORS.find((c) => c.key === color) ?? TAG_COLORS[0];
+}
+
+export interface LinkPreview {
+  href: string;
+  host: string;
+  shortPath: string;
+  primaryText: string;
+  secondaryText: string;
+  kind: 'code' | 'doc' | 'design' | 'web';
+}
+
+export function normalizeClientLinkUrl(raw: string): { url: string | null; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { url: null, error: 'Enter a URL.' };
+  }
+
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed);
+  const candidate = hasExplicitScheme ? trimmed : `https://${trimmed}`;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { url: null, error: 'Enter a valid web address (e.g. https://example.com).' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { url: null, error: 'Only http:// and https:// web links are allowed.' };
+  }
+  if (!parsed.hostname || !parsed.hostname.includes('.')) {
+    return { url: null, error: 'Enter a valid web domain (e.g. docs.example.com).' };
+  }
+
+  return { url: parsed.toString() };
+}
+
+export function getLinkPreview(link: TodoLink): LinkPreview | null {
+  try {
+    const parsed = new URL(link.url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+
+    const host = parsed.hostname.replace(/^www\./, '');
+    const rawPath = parsed.pathname.replace(/\/+$/, '');
+    const shortPath =
+      rawPath && rawPath !== '/'
+        ? rawPath.length > 26
+          ? `${rawPath.slice(0, 23)}...`
+          : rawPath
+        : '';
+
+    let kind: LinkPreview['kind'] = 'web';
+    if (
+      host.includes('github.com') ||
+      host.includes('gitlab.com') ||
+      host.includes('bitbucket.org') ||
+      host.includes('stackoverflow.com')
+    ) {
+      kind = 'code';
+    } else if (
+      host.includes('figma.com') ||
+      host.includes('dribbble.com') ||
+      host.includes('framer.com')
+    ) {
+      kind = 'design';
+    } else if (
+      host.includes('docs.google.com') ||
+      host.includes('notion.so') ||
+      host.includes('notion.site') ||
+      host.includes('confluence') ||
+      host.includes('developer.mozilla.org') ||
+      host.startsWith('docs.')
+    ) {
+      kind = 'doc';
+    }
+
+    const cleanLabel = link.label.trim();
+    const primaryText = cleanLabel || host;
+    const secondaryText = cleanLabel ? host : shortPath;
+
+    return {
+      href: parsed.toString(),
+      host,
+      shortPath,
+      primaryText,
+      secondaryText,
+      kind,
+    };
+  } catch {
+    return null;
+  }
 }

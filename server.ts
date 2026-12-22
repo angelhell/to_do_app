@@ -19,7 +19,7 @@ import {
   upsertUser,
   type TodoDto,
 } from './src/db/todos.ts';
-import type { TagColor, TodoPriority, TodoTag } from './src/db/schema.ts';
+import type { TagColor, TodoLink, TodoPriority, TodoTag } from './src/db/schema.ts';
 import { optionalAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -157,6 +157,76 @@ function parseOptionalTags(
     }
   }
   return { provided: true, value: tags };
+}
+
+function parseSingleLink(
+  raw: unknown,
+): { link: TodoLink | null; error?: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { link: null, error: 'Each link must be an object with url and optional label.' };
+  }
+  const item = raw as { url?: unknown; label?: unknown };
+  if (typeof item.url !== 'string' || item.url.trim().length === 0) {
+    return { link: null, error: 'Link URL must be a non-empty string.' };
+  }
+  const rawUrl = item.url.trim();
+  if (rawUrl.length > 2048) {
+    return { link: null, error: 'Link URL must be 2048 characters or fewer.' };
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return { link: null, error: 'Link URL must be a valid web URL.' };
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return { link: null, error: 'Links must use http:// or https:// URLs.' };
+  }
+  if (!parsedUrl.hostname) {
+    return { link: null, error: 'Link URL must include a valid hostname.' };
+  }
+
+  let label = '';
+  if (item.label !== undefined) {
+    if (typeof item.label !== 'string') {
+      return { link: null, error: 'Link label must be text.' };
+    }
+    label = item.label.trim();
+    if (label.length > 60) {
+      return { link: null, error: 'Link label must be 60 characters or fewer.' };
+    }
+  }
+
+  return { link: { url: parsedUrl.toString(), label } };
+}
+
+function parseOptionalLinks(
+  raw: unknown,
+): { provided: boolean; value: TodoLink[]; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { provided: true, value: [], error: 'Links must be an array.' };
+  }
+  if (raw.length > 8) {
+    return { provided: true, value: [], error: 'A task can have at most 8 links.' };
+  }
+  const seen = new Set<string>();
+  const links: TodoLink[] = [];
+  for (const entry of raw) {
+    const parsed = parseSingleLink(entry);
+    if (parsed.error || !parsed.link) {
+      return { provided: true, value: [], error: parsed.error || 'Invalid link entry.' };
+    }
+    if (!seen.has(parsed.link.url)) {
+      seen.add(parsed.link.url);
+      links.push(parsed.link);
+    }
+  }
+  return { provided: true, value: links };
 }
 
 async function startServer() {
@@ -407,6 +477,12 @@ async function startServer() {
       return;
     }
 
+    const linksParsed = parseOptionalLinks(body?.links);
+    if (linksParsed.error) {
+      res.status(400).json({ error: linksParsed.error });
+      return;
+    }
+
     const dueParsed = parseOptionalTimestamp(body?.dueAt, 'Due date');
     if (dueParsed.error) {
       res.status(400).json({ error: dueParsed.error });
@@ -434,6 +510,7 @@ async function startServer() {
         completed: typeof rawCompleted === 'boolean' ? rawCompleted : false,
         priority: priorityParsed.value,
         tags: tagsParsed.value,
+        links: linksParsed.value,
         dueAt: dueParsed.provided ? dueParsed.value : null,
         reminderAt: reminderParsed.provided ? reminderParsed.value : null,
         authorUid: req.user?.uid ?? null,
@@ -467,6 +544,7 @@ async function startServer() {
       completed?: boolean;
       priority?: TodoPriority;
       tags?: TodoTag[];
+      links?: TodoLink[];
       dueAt?: Date | null;
       reminderAt?: Date | null;
     } = {};
@@ -519,6 +597,15 @@ async function startServer() {
     }
     if (tagsParsed.provided) {
       patch.tags = tagsParsed.value;
+    }
+
+    const linksParsed = parseOptionalLinks(body.links);
+    if (linksParsed.error) {
+      res.status(400).json({ error: linksParsed.error });
+      return;
+    }
+    if (linksParsed.provided) {
+      patch.links = linksParsed.value;
     }
 
     const dueParsed = parseOptionalTimestamp(body.dueAt, 'Due date');
