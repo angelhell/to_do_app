@@ -57,6 +57,7 @@ export interface Todo {
   subtasks: TodoSubtask[];
   estimatedMinutes: number;
   actualMinutes: number;
+  blockedByIds: number[];
   commentCount?: number;
   position: number;
   dueAt: string | null;
@@ -69,7 +70,7 @@ export interface Todo {
 export type TodoFilter = 'all' | 'active' | 'completed' | 'upcoming' | 'overdue';
 export type TodoGroupBy = 'none' | 'priority' | 'tag' | 'status';
 export type TodoSortBy = 'manual' | 'priority' | 'dueDate' | 'newest';
-export type ActiveTab = 'workspace' | 'calendar' | 'analytics' | 'api';
+export type ActiveTab = 'workspace' | 'calendar' | 'notes' | 'analytics' | 'api';
 export type ThemeMode = 'light' | 'dark';
 
 export type SyncEvent =

@@ -35,6 +35,7 @@ export type DrawerTab = 'details' | 'timeline';
 
 interface TaskDetailDrawerProps {
   todo: Todo | null;
+  allTodos: Todo[];
   initialTab?: DrawerTab;
   saving: boolean;
   deleting: boolean;
@@ -66,6 +67,7 @@ interface TaskDetailDrawerProps {
       subtasks: TodoSubtask[];
       estimatedMinutes: number;
       actualMinutes: number;
+      blockedByIds: number[];
       dueAt: string | null;
       reminderAt: string | null;
     },
@@ -158,6 +160,7 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
   const [subtasks, setSubtasks] = useState<TodoSubtask[]>([]);
   const [estimatedMinutes, setEstimatedMinutes] = useState<string>('0');
   const [actualMinutes, setActualMinutes] = useState<string>('0');
+  const [blockedByIds, setBlockedByIds] = useState<number[]>([]);
   const [dueAt, setDueAt] = useState('');
   const [reminderAt, setReminderAt] = useState('');
 
@@ -242,6 +245,7 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
     setSubtasks(todo.subtasks);
     setEstimatedMinutes(String(todo.estimatedMinutes ?? 0));
     setActualMinutes(String(todo.actualMinutes ?? 0));
+    setBlockedByIds(todo.blockedByIds ?? []);
     setDueAt(toLocalDatetimeInput(todo.dueAt));
     setReminderAt(toLocalDatetimeInput(todo.reminderAt));
   }, [todo]);
@@ -255,6 +259,7 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       recurrence !== todo.recurrence ||
       Number(estimatedMinutes) !== (todo.estimatedMinutes ?? 0) ||
       Number(actualMinutes) !== (todo.actualMinutes ?? 0) ||
+      JSON.stringify(blockedByIds) !== JSON.stringify(todo.blockedByIds ?? []) ||
       dueAt !== toLocalDatetimeInput(todo.dueAt) ||
       reminderAt !== toLocalDatetimeInput(todo.reminderAt) ||
       JSON.stringify(tags) !== JSON.stringify(todo.tags) ||
@@ -293,6 +298,7 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       subtasks,
       estimatedMinutes: Math.max(0, parseInt(estimatedMinutes, 10) || 0),
       actualMinutes: Math.max(0, parseInt(actualMinutes, 10) || 0),
+      blockedByIds,
       dueAt: fromLocalDatetimeInput(dueAt),
       reminderAt: fromLocalDatetimeInput(reminderAt),
     });
@@ -566,6 +572,51 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
                   subtasks={subtasks}
                   onChange={handleSubtasksChange}
                 />
+              </div>
+
+              {/* Task Dependencies / Blocking Chains */}
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Blocked By (Task Dependencies)
+                </label>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
+                  {allTodos.filter((t) => t.id !== todo.id).length === 0 ? (
+                    <p className="text-xs text-slate-400 py-1">No other tasks available to block this task.</p>
+                  ) : (
+                    allTodos
+                      .filter((t) => t.id !== todo.id)
+                      .map((other) => {
+                        const isBlocked = blockedByIds.includes(other.id);
+                        return (
+                          <label
+                            key={other.id}
+                            className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer hover:bg-slate-100/60 dark:hover:bg-slate-900 p-1.5 rounded-lg transition-colors"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isBlocked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setBlockedByIds((prev) => [...prev, other.id]);
+                                } else {
+                                  setBlockedByIds((prev) => prev.filter((id) => id !== other.id));
+                                }
+                              }}
+                              className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-500 w-3.5 h-3.5"
+                            />
+                            <span className="truncate flex-1">
+                              #{other.id}: {other.title}
+                            </span>
+                            {other.completed && (
+                              <span className="text-[10px] text-emerald-600 dark:text-emerald-400 shrink-0 font-medium">
+                                Done
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })
+                  )}
+                </div>
               </div>
 
               {/* Time Tracking (Estimate vs Actual) */}

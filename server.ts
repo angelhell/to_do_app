@@ -666,6 +666,16 @@ async function startServer() {
       return;
     }
 
+    let blockedByIds: number[] = [];
+    if (body?.blockedByIds !== undefined) {
+      const parsedBlocked = parseIdArray(body.blockedByIds, 20);
+      if (parsedBlocked.error) {
+        res.status(400).json({ error: parsedBlocked.error });
+        return;
+      }
+      blockedByIds = parsedBlocked.ids;
+    }
+
     try {
       if (req.user) {
         await upsertUser(
@@ -687,6 +697,7 @@ async function startServer() {
         subtasks: subtasksParsed.value,
         estimatedMinutes,
         actualMinutes,
+        blockedByIds,
         dueAt: dueParsed.provided ? dueParsed.value : null,
         reminderAt: reminderParsed.provided ? reminderParsed.value : null,
         authorUid: actor.uid,
@@ -726,6 +737,7 @@ async function startServer() {
       subtasks?: TodoSubtask[];
       estimatedMinutes?: number;
       actualMinutes?: number;
+      blockedByIds?: number[];
       dueAt?: Date | null;
       reminderAt?: Date | null;
     } = {};
@@ -829,6 +841,15 @@ async function startServer() {
         return;
       }
       patch.actualMinutes = body.actualMinutes;
+    }
+
+    if (body.blockedByIds !== undefined) {
+      const parsedBlocked = parseIdArray(body.blockedByIds, 20);
+      if (parsedBlocked.error) {
+        res.status(400).json({ error: parsedBlocked.error });
+        return;
+      }
+      patch.blockedByIds = parsedBlocked.ids;
     }
 
     const dueParsed = parseOptionalTimestamp(body.dueAt, 'Due date');

@@ -40,6 +40,7 @@ export const todos = pgTable('todos', {
   subtasks: jsonb('subtasks').$type<TodoSubtask[]>().notNull().default([]),
   estimatedMinutes: integer('estimated_minutes').notNull().default(0),
   actualMinutes: integer('actual_minutes').notNull().default(0),
+  blockedByIds: jsonb('blocked_by_ids').$type<number[]>().notNull().default([]),
   position: integer('position').notNull().default(0),
   dueAt: timestamp('due_at'),
   reminderAt: timestamp('reminder_at'),
