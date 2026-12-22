@@ -1,4 +1,25 @@
-import type { TagColor, TodoLink, TodoPriority } from '../types/todo.ts';
+import type { TagColor, TodoLink, TodoPriority, TodoRecurrence } from '../types/todo.ts';
+
+export const RECURRENCE_OPTIONS: readonly {
+  value: TodoRecurrence;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { value: 'daily', label: 'Daily', shortLabel: 'Daily' },
+  { value: 'weekdays', label: 'Weekdays (Mon–Fri)', shortLabel: 'Weekdays' },
+  { value: 'weekly', label: 'Weekly', shortLabel: 'Weekly' },
+  { value: 'monthly', label: 'Monthly', shortLabel: 'Monthly' },
+];
+
+export const RECURRENCE_META: Record<
+  TodoRecurrence,
+  { label: string; shortLabel: string }
+> = {
+  daily: { label: 'Repeats daily', shortLabel: 'Daily' },
+  weekdays: { label: 'Repeats weekdays', shortLabel: 'Weekdays' },
+  weekly: { label: 'Repeats weekly', shortLabel: 'Weekly' },
+  monthly: { label: 'Repeats monthly', shortLabel: 'Monthly' },
+};
 
 export const PRIORITY_ORDER: Record<TodoPriority, number> = {
   urgent: 0,

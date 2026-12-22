@@ -31,13 +31,19 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'create',
     method: 'POST',
     path: '/api/todos',
-    summary: 'Create a task with priority, color-coded tags, reference links, dueAt, and reminderAt',
+    summary:
+      'Create a task with priority, recurrence, subtasks checklist, tags, links, dueAt, and reminderAt',
     defaultTarget: '/api/todos',
     defaultBody: JSON.stringify(
       {
-        title: 'Inspect API response',
+        title: 'Weekly API audit',
         description: 'Created from the interactive REST API runner',
         priority: 'high',
+        recurrence: 'weekly',
+        subtasks: [
+          { id: 's1', title: 'Review slow query logs', completed: false },
+          { id: 's2', title: 'Verify WebSocket broadcast metrics', completed: false },
+        ],
         tags: [
           { name: 'api', color: 'blue' },
           { name: 'review', color: 'emerald' },
@@ -56,7 +62,8 @@ const ENDPOINTS: EndpointDef[] = [
     id: 'update',
     method: 'PATCH',
     path: '/api/todos/:id',
-    summary: 'Update title, description, completed, priority, tags, links, dueAt, or reminderAt',
+    summary:
+      'Update fields (completing a recurring task automatically spawns nextOccurrence)',
     defaultTarget: '/api/todos/1',
     defaultBody: JSON.stringify(
       {
@@ -92,6 +99,43 @@ const ENDPOINTS: EndpointDef[] = [
     defaultBody: JSON.stringify(
       {
         orderedIds: [1, 2, 3],
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: 'timeline',
+    method: 'GET',
+    path: '/api/todos/:id/timeline',
+    summary: 'Fetch task comments and automatic audit activity log',
+    defaultTarget: '/api/todos/1/timeline',
+  },
+  {
+    id: 'comment',
+    method: 'POST',
+    path: '/api/todos/:id/comments',
+    summary: 'Post a discussion comment and append an audit log entry',
+    defaultTarget: '/api/todos/1/comments',
+    defaultBody: JSON.stringify(
+      {
+        body: 'Verified schema migration and real-time sync across tabs.',
+        authorName: 'Workspace member',
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    id: 'activity',
+    method: 'POST',
+    path: '/api/todos/:id/activity',
+    summary: 'Log a completed Pomodoro focus session to task activity history',
+    defaultTarget: '/api/todos/1/activity',
+    defaultBody: JSON.stringify(
+      {
+        action: 'focus_logged',
+        summary: 'Completed 25m Pomodoro focus session',
       },
       null,
       2,

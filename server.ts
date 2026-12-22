@@ -6,20 +6,34 @@ import type { Request, Response, NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   VALID_PRIORITIES,
+  VALID_RECURRENCES,
   VALID_TAG_COLORS,
+  addTodoComment,
   batchDeleteTodos,
   batchUpdateTodos,
   clearCompletedTodos,
   createTodo,
   deleteTodo,
+  deleteTodoComment,
   getTodoById,
+  getTodoTimeline,
   listTodos,
+  logTodoActivity,
   reorderTodos,
   updateTodo,
   upsertUser,
+  type TodoActivityDto,
+  type TodoCommentDto,
   type TodoDto,
 } from './src/db/todos.ts';
-import type { TagColor, TodoLink, TodoPriority, TodoTag } from './src/db/schema.ts';
+import type {
+  TagColor,
+  TodoLink,
+  TodoPriority,
+  TodoRecurrence,
+  TodoSubtask,
+  TodoTag,
+} from './src/db/schema.ts';
 import { optionalAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,7 +51,26 @@ type SyncEvent =
   | { type: 'todos:reordered'; orderedIds: number[] }
   | { type: 'todos:cleared'; deletedCount: number }
   | { type: 'todos:batch-updated'; todos: TodoDto[] }
-  | { type: 'todos:batch-deleted'; deletedIds: number[] };
+  | { type: 'todos:batch-deleted'; deletedIds: number[] }
+  | {
+      type: 'todo:commented';
+      todoId: number;
+      comment: TodoCommentDto;
+      activity: TodoActivityDto;
+      commentCount: number;
+    }
+  | { type: 'todo:comment-deleted'; todoId: number; commentId: number; commentCount: number }
+  | { type: 'todo:activity'; todoId: number; activity: TodoActivityDto };
+
+function getActorFromRequest(req: AuthRequest): { name: string; uid: string | null } {
+  const uid = req.user?.uid ?? null;
+  const rawName = typeof req.user?.name === 'string' ? req.user.name.trim() : '';
+  const email = typeof req.user?.email === 'string' ? req.user.email.trim() : '';
+  return {
+    name: rawName || email || 'Workspace member',
+    uid,
+  };
+}
 
 function parseTodoId(rawId: string | string[] | undefined): number | null {
   if (typeof rawId !== 'string' || !/^\d+$/.test(rawId)) {
@@ -229,6 +262,93 @@ function parseOptionalLinks(
   return { provided: true, value: links };
 }
 
+function parseOptionalRecurrence(
+  raw: unknown,
+): { provided: boolean; value: TodoRecurrence | null; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: null };
+  }
+  if (raw === null || raw === '') {
+    return { provided: true, value: null };
+  }
+  if (
+    typeof raw !== 'string' ||
+    !(VALID_RECURRENCES as readonly string[]).includes(raw)
+  ) {
+    return {
+      provided: true,
+      value: null,
+      error: `Recurrence must be one of: ${VALID_RECURRENCES.join(', ')}, or null.`,
+    };
+  }
+  return { provided: true, value: raw as TodoRecurrence };
+}
+
+function parseOptionalSubtasks(
+  raw: unknown,
+): { provided: boolean; value: TodoSubtask[]; error?: string } {
+  if (raw === undefined) {
+    return { provided: false, value: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return { provided: true, value: [], error: 'Subtasks must be an array.' };
+  }
+  if (raw.length > 25) {
+    return { provided: true, value: [], error: 'A task can have at most 25 subtasks.' };
+  }
+
+  const seen = new Set<string>();
+  const subtasks: TodoSubtask[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') {
+      return {
+        provided: true,
+        value: [],
+        error: 'Each subtask must be an object with a title.',
+      };
+    }
+    const item = entry as { id?: unknown; title?: unknown; completed?: unknown };
+    if (typeof item.title !== 'string' || item.title.trim().length === 0) {
+      return {
+        provided: true,
+        value: [],
+        error: 'Each subtask title must be a non-empty string.',
+      };
+    }
+    const title = item.title.trim();
+    if (title.length > 160) {
+      return {
+        provided: true,
+        value: [],
+        error: 'Subtask title must be 160 characters or fewer.',
+      };
+    }
+    if (item.completed !== undefined && typeof item.completed !== 'boolean') {
+      return {
+        provided: true,
+        value: [],
+        error: 'Subtask completed flag must be a boolean.',
+      };
+    }
+
+    const rawId =
+      typeof item.id === 'string' && item.id.trim().length > 0
+        ? item.id.trim().slice(0, 64)
+        : `sub-${i + 1}`;
+    const id = seen.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    seen.add(id);
+
+    subtasks.push({
+      id,
+      title,
+      completed: Boolean(item.completed),
+    });
+  }
+
+  return { provided: true, value: subtasks };
+}
+
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
@@ -306,7 +426,7 @@ async function startServer() {
   });
 
   // POST /api/todos/batch
-  app.post('/api/todos/batch', async (req: Request, res: Response) => {
+  app.post('/api/todos/batch', async (req: AuthRequest, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     const parsedIds = parseIdArray(body?.ids, 500);
     if (parsedIds.error) {
@@ -320,6 +440,8 @@ async function startServer() {
       return;
     }
 
+    const actor = getActorFromRequest(req);
+
     try {
       if (action === 'delete') {
         const deletedIds = await batchDeleteTodos(parsedIds.ids);
@@ -331,11 +453,14 @@ async function startServer() {
       }
 
       if (action === 'complete' || action === 'reopen') {
-        const updated = await batchUpdateTodos(parsedIds.ids, { action });
-        if (updated.length > 0) {
-          broadcast({ type: 'todos:batch-updated', todos: updated });
+        const result = await batchUpdateTodos(parsedIds.ids, { action }, actor);
+        if (result.todos.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: result.todos });
         }
-        res.json({ todos: updated });
+        for (const spawned of result.createdTodos) {
+          broadcast({ type: 'todo:created', todo: spawned });
+        }
+        res.json({ todos: result.todos, createdTodos: result.createdTodos });
         return;
       }
 
@@ -345,14 +470,18 @@ async function startServer() {
           res.status(400).json({ error: priorityParsed.error || 'Priority is required.' });
           return;
         }
-        const updated = await batchUpdateTodos(parsedIds.ids, {
-          action: 'priority',
-          priority: priorityParsed.value,
-        });
-        if (updated.length > 0) {
-          broadcast({ type: 'todos:batch-updated', todos: updated });
+        const result = await batchUpdateTodos(
+          parsedIds.ids,
+          {
+            action: 'priority',
+            priority: priorityParsed.value,
+          },
+          actor,
+        );
+        if (result.todos.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: result.todos });
         }
-        res.json({ todos: updated });
+        res.json({ todos: result.todos });
         return;
       }
 
@@ -362,14 +491,18 @@ async function startServer() {
           res.status(400).json({ error: tagParsed.error || 'Tag is required.' });
           return;
         }
-        const updated = await batchUpdateTodos(parsedIds.ids, {
-          action: 'add-tag',
-          tag: tagParsed.tag,
-        });
-        if (updated.length > 0) {
-          broadcast({ type: 'todos:batch-updated', todos: updated });
+        const result = await batchUpdateTodos(
+          parsedIds.ids,
+          {
+            action: 'add-tag',
+            tag: tagParsed.tag,
+          },
+          actor,
+        );
+        if (result.todos.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: result.todos });
         }
-        res.json({ todos: updated });
+        res.json({ todos: result.todos });
         return;
       }
 
@@ -378,14 +511,18 @@ async function startServer() {
           res.status(400).json({ error: 'tagName is required.' });
           return;
         }
-        const updated = await batchUpdateTodos(parsedIds.ids, {
-          action: 'remove-tag',
-          tagName: body.tagName.trim().slice(0, 24),
-        });
-        if (updated.length > 0) {
-          broadcast({ type: 'todos:batch-updated', todos: updated });
+        const result = await batchUpdateTodos(
+          parsedIds.ids,
+          {
+            action: 'remove-tag',
+            tagName: body.tagName.trim().slice(0, 24),
+          },
+          actor,
+        );
+        if (result.todos.length > 0) {
+          broadcast({ type: 'todos:batch-updated', todos: result.todos });
         }
-        res.json({ todos: updated });
+        res.json({ todos: result.todos });
         return;
       }
 
@@ -483,6 +620,18 @@ async function startServer() {
       return;
     }
 
+    const recurrenceParsed = parseOptionalRecurrence(body?.recurrence);
+    if (recurrenceParsed.error) {
+      res.status(400).json({ error: recurrenceParsed.error });
+      return;
+    }
+
+    const subtasksParsed = parseOptionalSubtasks(body?.subtasks);
+    if (subtasksParsed.error) {
+      res.status(400).json({ error: subtasksParsed.error });
+      return;
+    }
+
     const dueParsed = parseOptionalTimestamp(body?.dueAt, 'Due date');
     if (dueParsed.error) {
       res.status(400).json({ error: dueParsed.error });
@@ -504,16 +653,20 @@ async function startServer() {
         );
       }
 
+      const actor = getActorFromRequest(req);
       const todo = await createTodo({
         title,
         description,
         completed: typeof rawCompleted === 'boolean' ? rawCompleted : false,
         priority: priorityParsed.value,
+        recurrence: recurrenceParsed.provided ? recurrenceParsed.value : null,
         tags: tagsParsed.value,
         links: linksParsed.value,
+        subtasks: subtasksParsed.value,
         dueAt: dueParsed.provided ? dueParsed.value : null,
         reminderAt: reminderParsed.provided ? reminderParsed.value : null,
-        authorUid: req.user?.uid ?? null,
+        authorUid: actor.uid,
+        actorName: actor.name,
       });
 
       broadcast({ type: 'todo:created', todo });
@@ -543,8 +696,10 @@ async function startServer() {
       description?: string;
       completed?: boolean;
       priority?: TodoPriority;
+      recurrence?: TodoRecurrence | null;
       tags?: TodoTag[];
       links?: TodoLink[];
+      subtasks?: TodoSubtask[];
       dueAt?: Date | null;
       reminderAt?: Date | null;
     } = {};
@@ -590,6 +745,15 @@ async function startServer() {
       patch.priority = priorityParsed.value;
     }
 
+    const recurrenceParsed = parseOptionalRecurrence(body.recurrence);
+    if (recurrenceParsed.error) {
+      res.status(400).json({ error: recurrenceParsed.error });
+      return;
+    }
+    if (recurrenceParsed.provided) {
+      patch.recurrence = recurrenceParsed.value;
+    }
+
     const tagsParsed = parseOptionalTags(body.tags);
     if (tagsParsed.error) {
       res.status(400).json({ error: tagsParsed.error });
@@ -606,6 +770,15 @@ async function startServer() {
     }
     if (linksParsed.provided) {
       patch.links = linksParsed.value;
+    }
+
+    const subtasksParsed = parseOptionalSubtasks(body.subtasks);
+    if (subtasksParsed.error) {
+      res.status(400).json({ error: subtasksParsed.error });
+      return;
+    }
+    if (subtasksParsed.provided) {
+      patch.subtasks = subtasksParsed.value;
     }
 
     const dueParsed = parseOptionalTimestamp(body.dueAt, 'Due date');
@@ -632,13 +805,24 @@ async function startServer() {
     }
 
     try {
-      const updated = await updateTodo(id, patch);
-      if (!updated) {
+      const actor = getActorFromRequest(req);
+      const result = await updateTodo(id, patch, actor);
+      if (!result) {
         res.status(404).json({ error: 'Todo not found.' });
         return;
       }
-      broadcast({ type: 'todo:updated', todo: updated });
-      res.json({ todo: updated });
+      broadcast({ type: 'todo:updated', todo: result.todo });
+      if (result.nextOccurrence) {
+        broadcast({ type: 'todo:created', todo: result.nextOccurrence });
+      }
+      if (result.activity) {
+        broadcast({ type: 'todo:activity', todoId: id, activity: result.activity });
+      }
+      res.json({
+        todo: result.todo,
+        ...(result.nextOccurrence ? { nextOccurrence: result.nextOccurrence } : {}),
+        ...(result.activity ? { activity: result.activity } : {}),
+      });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to update todo.';
       res.status(500).json({ error: message });
@@ -647,6 +831,175 @@ async function startServer() {
 
   app.patch('/api/todos/:id', handleUpdate);
   app.put('/api/todos/:id', handleUpdate);
+
+  // GET /api/todos/:id/timeline
+  app.get('/api/todos/:id/timeline', async (req: Request, res: Response) => {
+    const id = parseTodoId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid todo ID.' });
+      return;
+    }
+
+    try {
+      const timeline = await getTodoTimeline(id);
+      if (!timeline) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      res.json(timeline);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch timeline.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // POST /api/todos/:id/comments
+  app.post('/api/todos/:id/comments', async (req: AuthRequest, res: Response) => {
+    const id = parseTodoId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid todo ID.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    if (typeof body?.body !== 'string' || body.body.trim().length === 0) {
+      res.status(400).json({ error: 'Comment text is required.' });
+      return;
+    }
+    const commentBody = body.body.trim();
+    if (commentBody.length > 2000) {
+      res.status(400).json({ error: 'Comment must be 2000 characters or fewer.' });
+      return;
+    }
+
+    if (body.authorName !== undefined && typeof body.authorName !== 'string') {
+      res.status(400).json({ error: 'Author name must be text.' });
+      return;
+    }
+    const actor = getActorFromRequest(req);
+    const providedName =
+      typeof body.authorName === 'string' ? body.authorName.trim() : '';
+    if (providedName.length > 60) {
+      res.status(400).json({ error: 'Author name must be 60 characters or fewer.' });
+      return;
+    }
+    const authorName = providedName || actor.name;
+
+    try {
+      const result = await addTodoComment(id, {
+        body: commentBody,
+        authorName,
+        authorUid: actor.uid,
+      });
+      if (!result) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      broadcast({
+        type: 'todo:commented',
+        todoId: id,
+        comment: result.comment,
+        activity: result.activity,
+        commentCount: result.commentCount,
+      });
+      res.status(201).json(result);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to post comment.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // DELETE /api/todos/:id/comments/:commentId
+  app.delete(
+    '/api/todos/:id/comments/:commentId',
+    async (req: Request, res: Response) => {
+      const id = parseTodoId(req.params.id);
+      const commentId = parseTodoId(req.params.commentId);
+      if (!id || !commentId) {
+        res.status(400).json({ error: 'Invalid task or comment ID.' });
+        return;
+      }
+
+      try {
+        const result = await deleteTodoComment(id, commentId);
+        if (!result) {
+          res.status(404).json({ error: 'Todo not found.' });
+          return;
+        }
+        if (!result.deleted) {
+          res.status(404).json({ error: 'Comment not found.' });
+          return;
+        }
+        broadcast({
+          type: 'todo:comment-deleted',
+          todoId: id,
+          commentId,
+          commentCount: result.commentCount,
+        });
+        res.json({ deleted: true, commentId, commentCount: result.commentCount });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Failed to delete comment.';
+        res.status(500).json({ error: message });
+      }
+    },
+  );
+
+  // POST /api/todos/:id/activity
+  app.post('/api/todos/:id/activity', async (req: AuthRequest, res: Response) => {
+    const id = parseTodoId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid todo ID.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    if (body?.action !== 'focus_logged') {
+      res.status(400).json({ error: 'Unsupported manual activity action.' });
+      return;
+    }
+
+    if (typeof body.summary !== 'string' || body.summary.trim().length === 0) {
+      res.status(400).json({ error: 'Activity summary is required.' });
+      return;
+    }
+    const summary = body.summary.trim();
+    if (summary.length > 200) {
+      res.status(400).json({ error: 'Activity summary must be 200 characters or fewer.' });
+      return;
+    }
+
+    if (body.actorName !== undefined && typeof body.actorName !== 'string') {
+      res.status(400).json({ error: 'Actor name must be text.' });
+      return;
+    }
+    const actor = getActorFromRequest(req);
+    const providedName =
+      typeof body.actorName === 'string' ? body.actorName.trim() : '';
+    if (providedName.length > 60) {
+      res.status(400).json({ error: 'Actor name must be 60 characters or fewer.' });
+      return;
+    }
+
+    try {
+      const activity = await logTodoActivity(id, {
+        action: 'focus_logged',
+        summary,
+        actorName: providedName || actor.name,
+        actorUid: actor.uid,
+      });
+      if (!activity) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      broadcast({ type: 'todo:activity', todoId: id, activity });
+      res.status(201).json({ activity });
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to log task activity.';
+      res.status(500).json({ error: message });
+    }
+  });
 
   // DELETE /api/todos/:id
   app.delete('/api/todos/:id', async (req: Request, res: Response) => {

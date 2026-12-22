@@ -1,16 +1,42 @@
-import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, lt, lte, min, or } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  gte,
+  ilike,
+  inArray,
+  isNotNull,
+  lt,
+  lte,
+  min,
+  or,
+} from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  todoActivities,
+  todoComments,
   todos,
   users,
   type TagColor,
+  type TodoActivityRecord,
+  type TodoCommentRecord,
   type TodoLink,
   type TodoPriority,
   type TodoRecord,
+  type TodoRecurrence,
+  type TodoSubtask,
   type TodoTag,
 } from './schema.ts';
 
 export const VALID_PRIORITIES: readonly TodoPriority[] = ['urgent', 'high', 'medium', 'low'];
+export const VALID_RECURRENCES: readonly TodoRecurrence[] = [
+  'daily',
+  'weekdays',
+  'weekly',
+  'monthly',
+];
 export const VALID_TAG_COLORS: readonly TagColor[] = [
   'slate',
   'blue',
@@ -26,8 +52,11 @@ export interface TodoDto {
   description: string;
   completed: boolean;
   priority: TodoPriority;
+  recurrence: TodoRecurrence | null;
   tags: TodoTag[];
   links: TodoLink[];
+  subtasks: TodoSubtask[];
+  commentCount: number;
   position: number;
   dueAt: string | null;
   reminderAt: string | null;
@@ -36,11 +65,37 @@ export interface TodoDto {
   updatedAt: string;
 }
 
+export interface TodoCommentDto {
+  id: number;
+  todoId: number;
+  authorName: string;
+  authorUid: string | null;
+  body: string;
+  createdAt: string;
+}
+
+export interface TodoActivityDto {
+  id: number;
+  todoId: number;
+  actorName: string;
+  actorUid: string | null;
+  action: string;
+  summary: string;
+  createdAt: string;
+}
+
 function normalizePriority(raw: unknown): TodoPriority {
   if (typeof raw === 'string' && (VALID_PRIORITIES as readonly string[]).includes(raw)) {
     return raw as TodoPriority;
   }
   return 'medium';
+}
+
+function normalizeRecurrence(raw: unknown): TodoRecurrence | null {
+  if (typeof raw === 'string' && (VALID_RECURRENCES as readonly string[]).includes(raw)) {
+    return raw as TodoRecurrence;
+  }
+  return null;
 }
 
 function normalizeTagColor(raw: unknown): TagColor {
@@ -100,15 +155,114 @@ function normalizeLinks(raw: unknown): TodoLink[] {
   return normalized;
 }
 
-export function serializeTodo(row: TodoRecord): TodoDto {
+function normalizeSubtasks(raw: unknown): TodoSubtask[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const normalized: TodoSubtask[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as { id?: unknown; title?: unknown; completed?: unknown };
+    if (typeof candidate.title !== 'string') continue;
+    const title = candidate.title.trim().slice(0, 160);
+    if (!title) continue;
+    const rawId =
+      typeof candidate.id === 'string' && candidate.id.trim().length > 0
+        ? candidate.id.trim().slice(0, 64)
+        : `sub-${i + 1}`;
+    const id = seen.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    seen.add(id);
+    normalized.push({
+      id,
+      title,
+      completed: Boolean(candidate.completed),
+    });
+    if (normalized.length >= 25) break;
+  }
+  return normalized;
+}
+
+export function advanceDateByRecurrence(base: Date, recurrence: TodoRecurrence): Date {
+  const next = new Date(base.getTime());
+  if (recurrence === 'daily') {
+    next.setDate(next.getDate() + 1);
+    return next;
+  }
+  if (recurrence === 'weekdays') {
+    do {
+      next.setDate(next.getDate() + 1);
+    } while (next.getDay() === 0 || next.getDay() === 6);
+    return next;
+  }
+  if (recurrence === 'weekly') {
+    next.setDate(next.getDate() + 7);
+    return next;
+  }
+  const targetDay = next.getDate();
+  next.setDate(1);
+  next.setMonth(next.getMonth() + 1);
+  const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+  next.setDate(Math.min(targetDay, maxDay));
+  return next;
+}
+
+function buildNextRecurringDates(
+  existing: TodoRecord,
+  recurrence: TodoRecurrence,
+  now: Date,
+): { dueAt: Date | null; reminderAt: Date | null } {
+  let nextDue: Date | null = null;
+  if (existing.dueAt) {
+    const baseDue =
+      existing.dueAt.getTime() >= now.getTime()
+        ? new Date(existing.dueAt.getTime())
+        : new Date(
+            now.getFullYear(),
+            now.getMonth(),
+            now.getDate(),
+            existing.dueAt.getHours(),
+            existing.dueAt.getMinutes(),
+            existing.dueAt.getSeconds(),
+          );
+    nextDue = advanceDateByRecurrence(baseDue, recurrence);
+  }
+
+  let nextReminder: Date | null = null;
+  if (existing.reminderAt) {
+    if (existing.dueAt && nextDue) {
+      const leadMs = existing.dueAt.getTime() - existing.reminderAt.getTime();
+      nextReminder = new Date(nextDue.getTime() - leadMs);
+    } else {
+      const baseRem =
+        existing.reminderAt.getTime() >= now.getTime()
+          ? new Date(existing.reminderAt.getTime())
+          : new Date(
+              now.getFullYear(),
+              now.getMonth(),
+              now.getDate(),
+              existing.reminderAt.getHours(),
+              existing.reminderAt.getMinutes(),
+              existing.reminderAt.getSeconds(),
+            );
+      nextReminder = advanceDateByRecurrence(baseRem, recurrence);
+    }
+  }
+
+  return { dueAt: nextDue, reminderAt: nextReminder };
+}
+
+export function serializeTodo(row: TodoRecord, commentCount = 0): TodoDto {
   return {
     id: row.id,
     title: row.title,
     description: row.description,
     completed: row.completed,
     priority: normalizePriority(row.priority),
+    recurrence: normalizeRecurrence(row.recurrence),
     tags: normalizeTags(row.tags),
     links: normalizeLinks(row.links),
+    subtasks: normalizeSubtasks(row.subtasks),
+    commentCount,
     position: row.position,
     dueAt: row.dueAt ? row.dueAt.toISOString() : null,
     reminderAt: row.reminderAt ? row.reminderAt.toISOString() : null,
@@ -116,6 +270,49 @@ export function serializeTodo(row: TodoRecord): TodoDto {
     insertedAt: row.insertedAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+export function serializeComment(row: TodoCommentRecord): TodoCommentDto {
+  return {
+    id: row.id,
+    todoId: row.todoId,
+    authorName: row.authorName,
+    authorUid: row.authorUid ?? null,
+    body: row.body,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function serializeActivity(row: TodoActivityRecord): TodoActivityDto {
+  return {
+    id: row.id,
+    todoId: row.todoId,
+    actorName: row.actorName,
+    actorUid: row.actorUid ?? null,
+    action: row.action,
+    summary: row.summary,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+async function getCommentCountMap(todoIds?: number[]): Promise<Map<number, number>> {
+  const query = db
+    .select({
+      todoId: todoComments.todoId,
+      total: count(),
+    })
+    .from(todoComments);
+
+  const rows =
+    todoIds && todoIds.length > 0
+      ? await query.where(inArray(todoComments.todoId, todoIds)).groupBy(todoComments.todoId)
+      : await query.groupBy(todoComments.todoId);
+
+  const map = new Map<number, number>();
+  for (const row of rows) {
+    map.set(row.todoId, Number(row.total) || 0);
+  }
+  return map;
 }
 
 export async function upsertUser(uid: string, email: string, displayName?: string | null) {
@@ -187,7 +384,10 @@ export async function listTodos(filters?: {
       .where(conditions.length > 0 ? and(...conditions) : undefined)
       .orderBy(asc(todos.position), desc(todos.insertedAt), desc(todos.id));
 
-    const serialized = rows.map(serializeTodo);
+    const commentMap = await getCommentCountMap();
+    const serialized = rows.map((row) =>
+      serializeTodo(row, commentMap.get(row.id) ?? 0),
+    );
 
     const tagFilter = filters?.tag?.trim().toLowerCase();
     if (tagFilter) {
@@ -206,7 +406,9 @@ export async function listTodos(filters?: {
 export async function getTodoById(id: number): Promise<TodoDto | null> {
   try {
     const rows = await db.select().from(todos).where(eq(todos.id, id)).limit(1);
-    return rows[0] ? serializeTodo(rows[0]) : null;
+    if (!rows[0]) return null;
+    const countMap = await getCommentCountMap([id]);
+    return serializeTodo(rows[0], countMap.get(id) ?? 0);
   } catch (error) {
     console.error('Failed to fetch todo by id:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -218,36 +420,54 @@ export async function createTodo(input: {
   description: string;
   completed?: boolean;
   priority?: TodoPriority;
+  recurrence?: TodoRecurrence | null;
   tags?: TodoTag[];
   links?: TodoLink[];
+  subtasks?: TodoSubtask[];
   dueAt?: Date | null;
   reminderAt?: Date | null;
   authorUid?: string | null;
+  actorName?: string;
 }): Promise<TodoDto> {
   try {
-    const now = new Date();
-    const minResult = await db.select({ minPos: min(todos.position) }).from(todos);
-    const currentMin = minResult[0]?.minPos;
-    const nextPosition = typeof currentMin === 'number' ? currentMin - 1 : 0;
+    return await db.transaction(async (tx) => {
+      const now = new Date();
+      const minResult = await tx.select({ minPos: min(todos.position) }).from(todos);
+      const currentMin = minResult[0]?.minPos;
+      const nextPosition = typeof currentMin === 'number' ? currentMin - 1 : 0;
 
-    const rows = await db
-      .insert(todos)
-      .values({
-        title: input.title,
-        description: input.description,
-        completed: input.completed ?? false,
-        priority: input.priority ?? 'medium',
-        tags: input.tags ?? [],
-        links: input.links ?? [],
-        position: nextPosition,
-        dueAt: input.dueAt ?? null,
-        reminderAt: input.reminderAt ?? null,
-        authorUid: input.authorUid ?? null,
-        insertedAt: now,
-        updatedAt: now,
-      })
-      .returning();
-    return serializeTodo(rows[0]);
+      const rows = await tx
+        .insert(todos)
+        .values({
+          title: input.title,
+          description: input.description,
+          completed: input.completed ?? false,
+          priority: input.priority ?? 'medium',
+          recurrence: input.recurrence ?? null,
+          tags: input.tags ?? [],
+          links: input.links ?? [],
+          subtasks: input.subtasks ?? [],
+          position: nextPosition,
+          dueAt: input.dueAt ?? null,
+          reminderAt: input.reminderAt ?? null,
+          authorUid: input.authorUid ?? null,
+          insertedAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      const created = rows[0];
+      await tx.insert(todoActivities).values({
+        todoId: created.id,
+        actorName: input.actorName || 'Workspace member',
+        actorUid: input.authorUid ?? null,
+        action: 'created',
+        summary: 'Created task',
+        createdAt: now,
+      });
+
+      return serializeTodo(created, 0);
+    });
   } catch (error) {
     console.error('Failed to create todo:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
@@ -261,34 +481,347 @@ export async function updateTodo(
     description?: string;
     completed?: boolean;
     priority?: TodoPriority;
+    recurrence?: TodoRecurrence | null;
     tags?: TodoTag[];
     links?: TodoLink[];
+    subtasks?: TodoSubtask[];
     dueAt?: Date | null;
     reminderAt?: Date | null;
   },
-): Promise<TodoDto | null> {
+  actor?: { name: string; uid: string | null },
+): Promise<{
+  todo: TodoDto;
+  nextOccurrence: TodoDto | null;
+  activity: TodoActivityDto | null;
+} | null> {
   try {
-    const updateValues: Partial<typeof todos.$inferInsert> = {
-      updatedAt: new Date(),
-    };
-    if (patch.title !== undefined) updateValues.title = patch.title;
-    if (patch.description !== undefined) updateValues.description = patch.description;
-    if (patch.completed !== undefined) updateValues.completed = patch.completed;
-    if (patch.priority !== undefined) updateValues.priority = patch.priority;
-    if (patch.tags !== undefined) updateValues.tags = patch.tags;
-    if (patch.links !== undefined) updateValues.links = patch.links;
-    if (patch.dueAt !== undefined) updateValues.dueAt = patch.dueAt;
-    if (patch.reminderAt !== undefined) updateValues.reminderAt = patch.reminderAt;
+    return await db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select()
+        .from(todos)
+        .where(eq(todos.id, id))
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) return null;
 
-    const rows = await db
-      .update(todos)
-      .set(updateValues)
-      .where(eq(todos.id, id))
-      .returning();
+      const now = new Date();
+      const updateValues: Partial<typeof todos.$inferInsert> = {
+        updatedAt: now,
+      };
+      if (patch.title !== undefined) updateValues.title = patch.title;
+      if (patch.description !== undefined) updateValues.description = patch.description;
+      if (patch.completed !== undefined) updateValues.completed = patch.completed;
+      if (patch.priority !== undefined) updateValues.priority = patch.priority;
+      if (patch.recurrence !== undefined) updateValues.recurrence = patch.recurrence;
+      if (patch.tags !== undefined) updateValues.tags = patch.tags;
+      if (patch.links !== undefined) updateValues.links = patch.links;
+      if (patch.subtasks !== undefined) updateValues.subtasks = patch.subtasks;
+      if (patch.dueAt !== undefined) updateValues.dueAt = patch.dueAt;
+      if (patch.reminderAt !== undefined) updateValues.reminderAt = patch.reminderAt;
 
-    return rows[0] ? serializeTodo(rows[0]) : null;
+      const updatedRows = await tx
+        .update(todos)
+        .set(updateValues)
+        .where(eq(todos.id, id))
+        .returning();
+
+      const updated = updatedRows[0];
+      if (!updated) return null;
+
+      // Summarize meaningful edits for the audit trail
+      const changeNotes: string[] = [];
+      let actionType = 'edited';
+
+      if (patch.completed !== undefined && patch.completed !== existing.completed) {
+        if (patch.completed) {
+          actionType = 'completed';
+          changeNotes.push('Marked task complete');
+        } else {
+          actionType = 'reopened';
+          changeNotes.push('Reopened task');
+        }
+      }
+      if (patch.title !== undefined && patch.title !== existing.title) {
+        changeNotes.push(`Renamed task to "${patch.title}"`);
+      }
+      if (patch.priority !== undefined && patch.priority !== existing.priority) {
+        changeNotes.push(`Set priority to ${patch.priority}`);
+      }
+      if (patch.recurrence !== undefined && patch.recurrence !== existing.recurrence) {
+        changeNotes.push(
+          patch.recurrence ? `Set repeat to ${patch.recurrence}` : 'Cleared repeat schedule',
+        );
+      }
+      if (patch.description !== undefined && patch.description !== existing.description) {
+        changeNotes.push('Updated notes');
+      }
+      if (patch.subtasks !== undefined) {
+        const doneCount = patch.subtasks.filter((s) => s.completed).length;
+        changeNotes.push(
+          `Updated checklist (${doneCount}/${patch.subtasks.length} steps done)`,
+        );
+      }
+      if (patch.tags !== undefined) {
+        changeNotes.push(`Updated tags (${patch.tags.length})`);
+      }
+      if (patch.links !== undefined) {
+        changeNotes.push(`Updated links (${patch.links.length})`);
+      }
+      if (patch.dueAt !== undefined) {
+        changeNotes.push(patch.dueAt ? 'Updated due date' : 'Cleared due date');
+      }
+      if (patch.reminderAt !== undefined) {
+        changeNotes.push(patch.reminderAt ? 'Updated reminder' : 'Cleared reminder');
+      }
+
+      let recordedActivity: TodoActivityDto | null = null;
+      if (changeNotes.length > 0) {
+        const actRows = await tx
+          .insert(todoActivities)
+          .values({
+            todoId: id,
+            actorName: actor?.name || 'Workspace member',
+            actorUid: actor?.uid ?? null,
+            action: actionType,
+            summary: changeNotes.slice(0, 3).join(' · '),
+            createdAt: now,
+          })
+          .returning();
+        if (actRows[0]) {
+          recordedActivity = serializeActivity(actRows[0]);
+        }
+      }
+
+      let nextOccurrence: TodoDto | null = null;
+      const effectiveRecurrence = normalizeRecurrence(updated.recurrence);
+      const becameCompleted = !existing.completed && updated.completed;
+
+      if (becameCompleted && effectiveRecurrence) {
+        const minResult = await tx.select({ minPos: min(todos.position) }).from(todos);
+        const currentMin = minResult[0]?.minPos;
+        const nextPosition = typeof currentMin === 'number' ? currentMin - 1 : 0;
+        const dates = buildNextRecurringDates(updated, effectiveRecurrence, now);
+        const resetSubtasks = normalizeSubtasks(updated.subtasks).map((sub) => ({
+          ...sub,
+          completed: false,
+        }));
+
+        const spawnedRows = await tx
+          .insert(todos)
+          .values({
+            title: updated.title,
+            description: updated.description,
+            completed: false,
+            priority: updated.priority,
+            recurrence: effectiveRecurrence,
+            tags: normalizeTags(updated.tags),
+            links: normalizeLinks(updated.links),
+            subtasks: resetSubtasks,
+            position: nextPosition,
+            dueAt: dates.dueAt,
+            reminderAt: dates.reminderAt,
+            authorUid: updated.authorUid,
+            insertedAt: now,
+            updatedAt: now,
+          })
+          .returning();
+
+        if (spawnedRows[0]) {
+          await tx.insert(todoActivities).values({
+            todoId: spawnedRows[0].id,
+            actorName: actor?.name || 'Workspace member',
+            actorUid: actor?.uid ?? null,
+            action: 'created',
+            summary: `Spawned ${effectiveRecurrence} occurrence from #${id}`,
+            createdAt: now,
+          });
+          nextOccurrence = serializeTodo(spawnedRows[0], 0);
+        }
+      }
+
+      const countRows = await tx
+        .select({ total: count() })
+        .from(todoComments)
+        .where(eq(todoComments.todoId, id));
+      const commentTotal = Number(countRows[0]?.total) || 0;
+
+      return {
+        todo: serializeTodo(updated, commentTotal),
+        nextOccurrence,
+        activity: recordedActivity,
+      };
+    });
   } catch (error) {
     console.error('Failed to update todo:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function getTodoTimeline(
+  todoId: number,
+): Promise<{ comments: TodoCommentDto[]; activities: TodoActivityDto[] } | null> {
+  try {
+    const existing = await db
+      .select({ id: todos.id })
+      .from(todos)
+      .where(eq(todos.id, todoId))
+      .limit(1);
+    if (!existing[0]) return null;
+
+    const [commentRows, activityRows] = await Promise.all([
+      db
+        .select()
+        .from(todoComments)
+        .where(eq(todoComments.todoId, todoId))
+        .orderBy(asc(todoComments.createdAt), asc(todoComments.id)),
+      db
+        .select()
+        .from(todoActivities)
+        .where(eq(todoActivities.todoId, todoId))
+        .orderBy(desc(todoActivities.createdAt), desc(todoActivities.id))
+        .limit(80),
+    ]);
+
+    return {
+      comments: commentRows.map(serializeComment),
+      activities: activityRows.map(serializeActivity),
+    };
+  } catch (error) {
+    console.error('Failed to fetch todo timeline:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function addTodoComment(
+  todoId: number,
+  input: { body: string; authorName: string; authorUid: string | null },
+): Promise<{
+  comment: TodoCommentDto;
+  activity: TodoActivityDto;
+  commentCount: number;
+} | null> {
+  try {
+    return await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: todos.id })
+        .from(todos)
+        .where(eq(todos.id, todoId))
+        .limit(1);
+      if (!existing[0]) return null;
+
+      const now = new Date();
+      const inserted = await tx
+        .insert(todoComments)
+        .values({
+          todoId,
+          body: input.body,
+          authorName: input.authorName,
+          authorUid: input.authorUid,
+          createdAt: now,
+        })
+        .returning();
+
+      const comment = serializeComment(inserted[0]);
+      const snippet =
+        input.body.length > 72 ? `${input.body.slice(0, 69)}...` : input.body;
+
+      const actRows = await tx
+        .insert(todoActivities)
+        .values({
+          todoId,
+          actorName: input.authorName,
+          actorUid: input.authorUid,
+          action: 'commented',
+          summary: `Commented: "${snippet}"`,
+          createdAt: now,
+        })
+        .returning();
+
+      const countRows = await tx
+        .select({ total: count() })
+        .from(todoComments)
+        .where(eq(todoComments.todoId, todoId));
+
+      return {
+        comment,
+        activity: serializeActivity(actRows[0]),
+        commentCount: Number(countRows[0]?.total) || 1,
+      };
+    });
+  } catch (error) {
+    console.error('Failed to add comment:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function deleteTodoComment(
+  todoId: number,
+  commentId: number,
+): Promise<{ deleted: boolean; commentCount: number } | null> {
+  try {
+    return await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: todos.id })
+        .from(todos)
+        .where(eq(todos.id, todoId))
+        .limit(1);
+      if (!existing[0]) return null;
+
+      const deletedRows = await tx
+        .delete(todoComments)
+        .where(and(eq(todoComments.id, commentId), eq(todoComments.todoId, todoId)))
+        .returning({ id: todoComments.id });
+
+      const countRows = await tx
+        .select({ total: count() })
+        .from(todoComments)
+        .where(eq(todoComments.todoId, todoId));
+
+      return {
+        deleted: deletedRows.length > 0,
+        commentCount: Number(countRows[0]?.total) || 0,
+      };
+    });
+  } catch (error) {
+    console.error('Failed to delete comment:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function logTodoActivity(
+  todoId: number,
+  input: {
+    action: string;
+    summary: string;
+    actorName: string;
+    actorUid: string | null;
+  },
+): Promise<TodoActivityDto | null> {
+  try {
+    return await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ id: todos.id })
+        .from(todos)
+        .where(eq(todos.id, todoId))
+        .limit(1);
+      if (!existing[0]) return null;
+
+      const rows = await tx
+        .insert(todoActivities)
+        .values({
+          todoId,
+          action: input.action,
+          summary: input.summary,
+          actorName: input.actorName,
+          actorUid: input.actorUid,
+          createdAt: new Date(),
+        })
+        .returning();
+
+      return rows[0] ? serializeActivity(rows[0]) : null;
+    });
+  } catch (error) {
+    console.error('Failed to record task activity:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }
@@ -301,19 +834,119 @@ export async function batchUpdateTodos(
     | { action: 'priority'; priority: TodoPriority }
     | { action: 'add-tag'; tag: TodoTag }
     | { action: 'remove-tag'; tagName: string },
-): Promise<TodoDto[]> {
-  if (ids.length === 0) return [];
+  actor?: { name: string; uid: string | null },
+): Promise<{ todos: TodoDto[]; createdTodos: TodoDto[] }> {
+  if (ids.length === 0) return { todos: [], createdTodos: [] };
   try {
     return await db.transaction(async (tx) => {
       const now = new Date();
+      const commentMap = await getCommentCountMap(ids);
+      const actorName = actor?.name || 'Workspace member';
+      const actorUid = actor?.uid ?? null;
 
-      if (operation.action === 'complete' || operation.action === 'reopen') {
-        const rows = await tx
+      if (operation.action === 'complete') {
+        const existingRows = await tx
+          .select()
+          .from(todos)
+          .where(inArray(todos.id, ids));
+
+        const recurringToSpawn = existingRows.filter(
+          (row) => !row.completed && normalizeRecurrence(row.recurrence) !== null,
+        );
+
+        const updatedRows = await tx
           .update(todos)
-          .set({ completed: operation.action === 'complete', updatedAt: now })
+          .set({ completed: true, updatedAt: now })
           .where(inArray(todos.id, ids))
           .returning();
-        return rows.map(serializeTodo);
+
+        for (const row of existingRows) {
+          if (!row.completed) {
+            await tx.insert(todoActivities).values({
+              todoId: row.id,
+              actorName,
+              actorUid,
+              action: 'completed',
+              summary: 'Marked complete (batch)',
+              createdAt: now,
+            });
+          }
+        }
+
+        const createdTodos: TodoDto[] = [];
+        if (recurringToSpawn.length > 0) {
+          const minResult = await tx.select({ minPos: min(todos.position) }).from(todos);
+          let nextPos =
+            typeof minResult[0]?.minPos === 'number' ? minResult[0].minPos - 1 : 0;
+
+          for (const source of recurringToSpawn) {
+            const recurrence = normalizeRecurrence(source.recurrence)!;
+            const dates = buildNextRecurringDates(source, recurrence, now);
+            const resetSubtasks = normalizeSubtasks(source.subtasks).map((sub) => ({
+              ...sub,
+              completed: false,
+            }));
+
+            const spawned = await tx
+              .insert(todos)
+              .values({
+                title: source.title,
+                description: source.description,
+                completed: false,
+                priority: source.priority,
+                recurrence,
+                tags: normalizeTags(source.tags),
+                links: normalizeLinks(source.links),
+                subtasks: resetSubtasks,
+                position: nextPos--,
+                dueAt: dates.dueAt,
+                reminderAt: dates.reminderAt,
+                authorUid: source.authorUid,
+                insertedAt: now,
+                updatedAt: now,
+              })
+              .returning();
+
+            if (spawned[0]) {
+              await tx.insert(todoActivities).values({
+                todoId: spawned[0].id,
+                actorName,
+                actorUid,
+                action: 'created',
+                summary: `Spawned ${recurrence} occurrence from #${source.id}`,
+                createdAt: now,
+              });
+              createdTodos.push(serializeTodo(spawned[0], 0));
+            }
+          }
+        }
+
+        return {
+          todos: updatedRows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          createdTodos,
+        };
+      }
+
+      if (operation.action === 'reopen') {
+        const rows = await tx
+          .update(todos)
+          .set({ completed: false, updatedAt: now })
+          .where(inArray(todos.id, ids))
+          .returning();
+        for (const r of rows) {
+          await tx.insert(todoActivities).values({
+            todoId: r.id,
+            actorName,
+            actorUid,
+            action: 'reopened',
+            summary: 'Reopened task (batch)',
+            createdAt: now,
+          });
+        }
+        return {
+          todos: rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          createdTodos: [],
+        };
       }
 
       if (operation.action === 'priority') {
@@ -322,7 +955,20 @@ export async function batchUpdateTodos(
           .set({ priority: operation.priority, updatedAt: now })
           .where(inArray(todos.id, ids))
           .returning();
-        return rows.map(serializeTodo);
+        for (const r of rows) {
+          await tx.insert(todoActivities).values({
+            todoId: r.id,
+            actorName,
+            actorUid,
+            action: 'edited',
+            summary: `Set priority to ${operation.priority} (batch)`,
+            createdAt: now,
+          });
+        }
+        return {
+          todos: rows.map((r) => serializeTodo(r, commentMap.get(r.id) ?? 0)),
+          createdTodos: [],
+        };
       }
 
       const existingRows = await tx
@@ -356,11 +1002,22 @@ export async function batchUpdateTodos(
           .where(eq(todos.id, row.id))
           .returning();
         if (saved[0]) {
-          updatedRows.push(serializeTodo(saved[0]));
+          await tx.insert(todoActivities).values({
+            todoId: row.id,
+            actorName,
+            actorUid,
+            action: 'edited',
+            summary:
+              operation.action === 'add-tag'
+                ? `Added tag "${operation.tag.name}" (batch)`
+                : `Removed tag "${operation.tagName}" (batch)`,
+            createdAt: now,
+          });
+          updatedRows.push(serializeTodo(saved[0], commentMap.get(row.id) ?? 0));
         }
       }
 
-      return updatedRows;
+      return { todos: updatedRows, createdTodos: [] };
     });
   } catch (error) {
     console.error('Failed to batch update todos:', error);

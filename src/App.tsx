@@ -8,39 +8,67 @@ import {
   Check,
   Clock,
   Command,
+  Download,
   ExternalLink,
   GripVertical,
   Layers,
+  ListChecks,
+  MessageSquare,
   Moon,
   Pencil,
   Plus,
   RefreshCw,
+  Repeat,
   Search,
+  Sparkles,
   Sun,
   Tag,
+  Timer,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { apiFetch, auth, logOut, signInWithGoogle } from './lib/firebase.ts';
-import { PRIORITY_META, PRIORITY_ORDER, getLinkPreview, getTagStyle } from './lib/taskMeta.ts';
+import { exportTodosAsCsv, exportTodosAsJson } from './lib/exportUtils.ts';
+import { parseQuickTaskInput } from './lib/quickParse.ts';
+import {
+  PRIORITY_META,
+  PRIORITY_ORDER,
+  RECURRENCE_META,
+  RECURRENCE_OPTIONS,
+  getLinkPreview,
+  getTagStyle,
+} from './lib/taskMeta.ts';
 import { ApiReference } from './components/ApiReference.tsx';
 import { BatchActionBar } from './components/BatchActionBar.tsx';
 import { CommandPalette, type CommandItem } from './components/CommandPalette.tsx';
 import { ConfettiBurst } from './components/ConfettiBurst.tsx';
 import { LinkEditor, LinkKindIcon } from './components/LinkEditor.tsx';
+import {
+  POMODORO_PRESETS,
+  formatCountdown,
+  type PomodoroMode,
+  type PomodoroState,
+} from './components/PomodoroBar.tsx';
+import { StatsDashboard } from './components/StatsDashboard.tsx';
+import { SubtaskEditor } from './components/SubtaskEditor.tsx';
 import { TagEditor } from './components/TagEditor.tsx';
+import { TaskDetailDrawer, type DrawerTab } from './components/TaskDetailDrawer.tsx';
 import type {
   ActiveTab,
   SyncEvent,
   TagColor,
   ThemeMode,
   Todo,
+  TodoActivity,
+  TodoComment,
   TodoFilter,
   TodoGroupBy,
   TodoLink,
   TodoPriority,
+  TodoRecurrence,
   TodoSortBy,
+  TodoSubtask,
   TodoTag,
 } from './types/todo.ts';
 
@@ -162,11 +190,14 @@ export function App() {
   const [newTitle, setNewTitle] = useState<string>('');
   const [newDescription, setNewDescription] = useState<string>('');
   const [newPriority, setNewPriority] = useState<TodoPriority>('medium');
+  const [newRecurrence, setNewRecurrence] = useState<TodoRecurrence | null>(null);
   const [newTags, setNewTags] = useState<TodoTag[]>([]);
   const [newLinks, setNewLinks] = useState<TodoLink[]>([]);
+  const [newSubtasks, setNewSubtasks] = useState<TodoSubtask[]>([]);
   const [newDueAt, setNewDueAt] = useState<string>('');
   const [newReminderAt, setNewReminderAt] = useState<string>('');
   const [showNewDetails, setShowNewDetails] = useState<boolean>(false);
+  const [smartParseEnabled, setSmartParseEnabled] = useState<boolean>(true);
   const [creating, setCreating] = useState<boolean>(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -190,18 +221,27 @@ export function App() {
   const [draggedId, setDraggedId] = useState<number | null>(null);
   const [dragOverId, setDragOverId] = useState<number | null>(null);
 
-  // Inline editing state
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editTitle, setEditTitle] = useState<string>('');
-  const [editDescription, setEditDescription] = useState<string>('');
-  const [editPriority, setEditPriority] = useState<TodoPriority>('medium');
-  const [editTags, setEditTags] = useState<TodoTag[]>([]);
-  const [editLinks, setEditLinks] = useState<TodoLink[]>([]);
-  const [editDueAt, setEditDueAt] = useState<string>('');
-  const [editReminderAt, setEditReminderAt] = useState<string>('');
+  // Slide-over detail drawer & timeline state
+  const [drawerTodoId, setDrawerTodoId] = useState<number | null>(null);
+  const [drawerInitialTab, setDrawerInitialTab] = useState<DrawerTab>('details');
+  const [timelinesByTodoId, setTimelinesByTodoId] = useState<
+    Record<number, { comments: TodoComment[]; activities: TodoActivity[] }>
+  >({});
+  const [timelineLoadingId, setTimelineLoadingId] = useState<number | null>(null);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [clearingCompleted, setClearingCompleted] = useState<boolean>(false);
+
+  // Integrated Pomodoro focus timer state
+  const [pomodoro, setPomodoro] = useState<PomodoroState>({
+    todoId: null,
+    mode: 'focus25',
+    remainingSec: POMODORO_PRESETS.focus25.seconds,
+    running: false,
+  });
+  const [loggingPomodoro, setLoggingPomodoro] = useState<boolean>(false);
+  const pomodoroAutoLoggedRef = useRef<boolean>(false);
 
   // Optional Firebase user attribution
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -318,6 +358,67 @@ export function App() {
           } else if (event.type === 'todos:batch-deleted') {
             const deletedSet = new Set(event.deletedIds);
             setTodos((prev) => prev.filter((item) => !deletedSet.has(item.id)));
+          } else if (event.type === 'todo:commented') {
+            setTodos((prev) =>
+              prev.map((item) =>
+                item.id === event.todoId
+                  ? { ...item, commentCount: event.commentCount }
+                  : item,
+              ),
+            );
+            setTimelinesByTodoId((prev) => {
+              const existing = prev[event.todoId];
+              if (!existing) return prev;
+              const nextComments = existing.comments.some((c) => c.id === event.comment.id)
+                ? existing.comments
+                : [...existing.comments, event.comment];
+              const nextActivities = existing.activities.some(
+                (a) => a.id === event.activity.id,
+              )
+                ? existing.activities
+                : [event.activity, ...existing.activities];
+              return {
+                ...prev,
+                [event.todoId]: {
+                  comments: nextComments,
+                  activities: nextActivities,
+                },
+              };
+            });
+          } else if (event.type === 'todo:comment-deleted') {
+            setTodos((prev) =>
+              prev.map((item) =>
+                item.id === event.todoId
+                  ? { ...item, commentCount: event.commentCount }
+                  : item,
+              ),
+            );
+            setTimelinesByTodoId((prev) => {
+              const existing = prev[event.todoId];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                [event.todoId]: {
+                  ...existing,
+                  comments: existing.comments.filter((c) => c.id !== event.commentId),
+                },
+              };
+            });
+          } else if (event.type === 'todo:activity') {
+            setTimelinesByTodoId((prev) => {
+              const existing = prev[event.todoId];
+              if (!existing) return prev;
+              if (existing.activities.some((a) => a.id === event.activity.id)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [event.todoId]: {
+                  ...existing,
+                  activities: [event.activity, ...existing.activities],
+                },
+              };
+            });
           }
         } catch {
           // Ignore malformed event
@@ -464,6 +565,297 @@ export function App() {
   const allTagItems = useMemo(
     () => availableTags.map((entry) => entry.tag),
     [availableTags],
+  );
+
+  const parsedQuickTask = useMemo(() => {
+    if (!smartParseEnabled || !newTitle.trim()) return null;
+    return parseQuickTaskInput(newTitle, allTagItems);
+  }, [smartParseEnabled, newTitle, allTagItems]);
+
+  const defaultAuthorName = useMemo(() => {
+    const raw = currentUser?.displayName?.trim() || currentUser?.email?.trim() || '';
+    return raw || 'Workspace member';
+  }, [currentUser]);
+
+  // Fetch drawer timeline (comments + audit history) whenever drawer switches tasks
+  useEffect(() => {
+    if (drawerTodoId === null) return;
+    let cancelled = false;
+    setTimelineLoadingId(drawerTodoId);
+    setTimelineError(null);
+
+    apiFetch(`/api/todos/${drawerTodoId}/timeline`)
+      .then(async (res) => {
+        const data = (await res.json()) as {
+          comments?: TodoComment[];
+          activities?: TodoActivity[];
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load comments and history.');
+        }
+        if (!cancelled) {
+          setTimelinesByTodoId((prev) => ({
+            ...prev,
+            [drawerTodoId]: {
+              comments: data.comments ?? [],
+              activities: data.activities ?? [],
+            },
+          }));
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setTimelineError(
+            err instanceof Error ? err.message : 'Failed to load comments and history.',
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setTimelineLoadingId((curr) => (curr === drawerTodoId ? null : curr));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerTodoId]);
+
+  const recordFocusActivity = useCallback(
+    async (todoId: number, summary: string) => {
+      setLoggingPomodoro(true);
+      try {
+        const res = await apiFetch(`/api/todos/${todoId}/activity`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'focus_logged',
+            summary,
+            actorName: defaultAuthorName,
+          }),
+        });
+        const data = (await res.json()) as { activity?: TodoActivity; error?: string };
+        if (!res.ok || !data.activity) {
+          throw new Error(data.error || 'Failed to log focus session.');
+        }
+        setTimelinesByTodoId((prev) => {
+          const existing = prev[todoId];
+          if (!existing) return prev;
+          if (existing.activities.some((a) => a.id === data.activity!.id)) return prev;
+          return {
+            ...prev,
+            [todoId]: {
+              ...existing,
+              activities: [data.activity!, ...existing.activities],
+            },
+          };
+        });
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to log focus session.');
+      } finally {
+        setLoggingPomodoro(false);
+      }
+    },
+    [defaultAuthorName],
+  );
+
+  // Active 1-second Pomodoro countdown
+  useEffect(() => {
+    if (!pomodoro.running) return;
+    pomodoroAutoLoggedRef.current = false;
+    const timer = window.setInterval(() => {
+      setPomodoro((prev) => {
+        if (!prev.running) return prev;
+        if (prev.remainingSec <= 1) {
+          return { ...prev, remainingSec: 0, running: false };
+        }
+        return { ...prev, remainingSec: prev.remainingSec - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [pomodoro.running]);
+
+  // Auto-log completed Pomodoro countdown to task audit activity
+  useEffect(() => {
+    if (
+      pomodoro.todoId !== null &&
+      !pomodoro.running &&
+      pomodoro.remainingSec === 0 &&
+      !pomodoroAutoLoggedRef.current
+    ) {
+      pomodoroAutoLoggedRef.current = true;
+      const targetId = pomodoro.todoId;
+      const label = POMODORO_PRESETS[pomodoro.mode].label;
+      void recordFocusActivity(targetId, `Completed ${label} Pomodoro session`);
+      if (notificationPermission === 'granted' && typeof Notification !== 'undefined') {
+        const targetTitle =
+          todos.find((t) => t.id === targetId)?.title || `Task #${targetId}`;
+        try {
+          new Notification(`${label} complete`, {
+            body: `Finished timer for ${targetTitle}`,
+          });
+        } catch {
+          // Ignore notification restrictions
+        }
+      }
+    }
+  }, [
+    pomodoro.todoId,
+    pomodoro.running,
+    pomodoro.remainingSec,
+    pomodoro.mode,
+    recordFocusActivity,
+    notificationPermission,
+    todos,
+  ]);
+
+  const handleStartOrTogglePomodoro = useCallback((todoId: number) => {
+    pomodoroAutoLoggedRef.current = false;
+    setPomodoro((prev) => {
+      if (prev.todoId === todoId) {
+        if (prev.remainingSec === 0) {
+          return {
+            ...prev,
+            remainingSec: POMODORO_PRESETS[prev.mode].seconds,
+            running: true,
+          };
+        }
+        return { ...prev, running: !prev.running };
+      }
+      return {
+        todoId,
+        mode: 'focus25',
+        remainingSec: POMODORO_PRESETS.focus25.seconds,
+        running: true,
+      };
+    });
+  }, []);
+
+  const handleSwitchPomodoroMode = useCallback((todoId: number, mode: PomodoroMode) => {
+    pomodoroAutoLoggedRef.current = false;
+    setPomodoro({
+      todoId,
+      mode,
+      remainingSec: POMODORO_PRESETS[mode].seconds,
+      running: false,
+    });
+  }, []);
+
+  const handleResetPomodoro = useCallback((todoId: number) => {
+    pomodoroAutoLoggedRef.current = false;
+    setPomodoro((prev) => ({
+      todoId,
+      mode: prev.todoId === todoId ? prev.mode : 'focus25',
+      remainingSec: POMODORO_PRESETS[prev.todoId === todoId ? prev.mode : 'focus25'].seconds,
+      running: false,
+    }));
+  }, []);
+
+  const handleLogPomodoro = useCallback(
+    async (todoId: number) => {
+      if (pomodoro.todoId !== todoId) return;
+      const totalSec = POMODORO_PRESETS[pomodoro.mode].seconds;
+      const elapsedMin = Math.max(1, Math.round((totalSec - pomodoro.remainingSec) / 60));
+      const label = POMODORO_PRESETS[pomodoro.mode].label;
+      await recordFocusActivity(todoId, `Logged ${elapsedMin}m (${label}) session`);
+      pomodoroAutoLoggedRef.current = false;
+      setPomodoro({
+        todoId,
+        mode: pomodoro.mode,
+        remainingSec: totalSec,
+        running: false,
+      });
+    },
+    [pomodoro, recordFocusActivity],
+  );
+
+  const handleAddComment = useCallback(
+    async (todoId: number, body: string, authorName: string): Promise<boolean> => {
+      setTimelineError(null);
+      try {
+        const res = await apiFetch(`/api/todos/${todoId}/comments`, {
+          method: 'POST',
+          body: JSON.stringify({ body, authorName }),
+        });
+        const data = (await res.json()) as {
+          comment?: TodoComment;
+          activity?: TodoActivity;
+          commentCount?: number;
+          error?: string;
+        };
+        if (!res.ok || !data.comment) {
+          throw new Error(data.error || 'Failed to post comment.');
+        }
+
+        const nextCount = data.commentCount;
+        if (typeof nextCount === 'number') {
+          setTodos((prev) =>
+            prev.map((item) =>
+              item.id === todoId ? { ...item, commentCount: nextCount } : item,
+            ),
+          );
+        }
+
+        setTimelinesByTodoId((prev) => {
+          const existing = prev[todoId] ?? { comments: [], activities: [] };
+          const nextComments = existing.comments.some((c) => c.id === data.comment!.id)
+            ? existing.comments
+            : [...existing.comments, data.comment!];
+          const nextActivities =
+            data.activity && !existing.activities.some((a) => a.id === data.activity!.id)
+              ? [data.activity, ...existing.activities]
+              : existing.activities;
+          return {
+            ...prev,
+            [todoId]: { comments: nextComments, activities: nextActivities },
+          };
+        });
+        return true;
+      } catch (err: unknown) {
+        setTimelineError(err instanceof Error ? err.message : 'Failed to post comment.');
+        return false;
+      }
+    },
+    [],
+  );
+
+  const handleDeleteComment = useCallback(
+    async (todoId: number, commentId: number) => {
+      setTimelineError(null);
+      try {
+        const res = await apiFetch(`/api/todos/${todoId}/comments/${commentId}`, {
+          method: 'DELETE',
+        });
+        const data = (await res.json()) as {
+          commentCount?: number;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to delete comment.');
+        }
+        if (typeof data.commentCount === 'number') {
+          setTodos((prev) =>
+            prev.map((item) =>
+              item.id === todoId ? { ...item, commentCount: data.commentCount } : item,
+            ),
+          );
+        }
+        setTimelinesByTodoId((prev) => {
+          const existing = prev[todoId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [todoId]: {
+              ...existing,
+              comments: existing.comments.filter((c) => c.id !== commentId),
+            },
+          };
+        });
+      } catch (err: unknown) {
+        setTimelineError(err instanceof Error ? err.message : 'Failed to delete comment.');
+      }
+    },
+    [],
   );
 
   // Prune deleted tasks from selectedIds
@@ -680,8 +1072,27 @@ export function App() {
 
   const handleCreateTodo = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedTitle = newTitle.trim();
-    if (!trimmedTitle || creating) return;
+    const rawTrimmed = newTitle.trim();
+    if (!rawTrimmed || creating) return;
+
+    const parsed = smartParseEnabled ? parseQuickTaskInput(rawTrimmed, allTagItems) : null;
+    const finalTitle = parsed ? parsed.cleanTitle : rawTrimmed;
+    const finalPriority = parsed?.priority ?? newPriority;
+    const finalRecurrence = newRecurrence ?? parsed?.recurrence ?? null;
+    const finalDueAt =
+      fromLocalDatetimeInput(newDueAt) ?? (parsed?.dueAt ? parsed.dueAt.toISOString() : null);
+
+    // Merge parsed #tags with manually added tags (deduplicated up to 8)
+    const mergedTags: TodoTag[] = [...newTags];
+    if (parsed?.tags.length) {
+      const seen = new Set(mergedTags.map((t) => t.name.toLowerCase()));
+      for (const parsedTag of parsed.tags) {
+        if (!seen.has(parsedTag.name.toLowerCase()) && mergedTags.length < 8) {
+          seen.add(parsedTag.name.toLowerCase());
+          mergedTags.push(parsedTag);
+        }
+      }
+    }
 
     setCreating(true);
     setError(null);
@@ -690,12 +1101,14 @@ export function App() {
       const res = await apiFetch('/api/todos', {
         method: 'POST',
         body: JSON.stringify({
-          title: trimmedTitle,
+          title: finalTitle,
           description: newDescription.trim(),
-          priority: newPriority,
-          tags: newTags,
+          priority: finalPriority,
+          recurrence: finalRecurrence,
+          tags: mergedTags,
           links: newLinks,
-          dueAt: fromLocalDatetimeInput(newDueAt),
+          subtasks: newSubtasks,
+          dueAt: finalDueAt,
           reminderAt: fromLocalDatetimeInput(newReminderAt),
         }),
       });
@@ -711,11 +1124,14 @@ export function App() {
       setNewTitle('');
       setNewDescription('');
       setNewPriority('medium');
+      setNewRecurrence(null);
       setNewTags([]);
       setNewLinks([]);
+      setNewSubtasks([]);
       setNewDueAt('');
       setNewReminderAt('');
       setShowNewDetails(false);
+      setSmartParseEnabled(true);
       if (filter === 'completed') {
         setFilter('all');
       }
@@ -740,13 +1156,24 @@ export function App() {
         method: 'PATCH',
         body: JSON.stringify({ completed: nextCompleted }),
       });
-      const data = (await res.json()) as { todo?: Todo; error?: string };
+      const data = (await res.json()) as {
+        todo?: Todo;
+        nextOccurrence?: Todo;
+        error?: string;
+      };
       if (!res.ok || !data.todo) {
         throw new Error(data.error || 'Failed to update task.');
       }
-      setTodos((prev) =>
-        prev.map((item) => (item.id === todo.id ? data.todo! : item)),
-      );
+      setTodos((prev) => {
+        const updated = prev.map((item) => (item.id === todo.id ? data.todo! : item));
+        if (
+          data.nextOccurrence &&
+          !updated.some((item) => item.id === data.nextOccurrence!.id)
+        ) {
+          return [data.nextOccurrence, ...updated];
+        }
+        return updated;
+      });
     } catch (err: unknown) {
       setTodos((prev) =>
         prev.map((item) =>
@@ -779,65 +1206,90 @@ export function App() {
     }
   };
 
-  const startEditing = useCallback((todo: Todo) => {
-    setEditingId(todo.id);
-    setEditTitle(todo.title);
-    setEditDescription(todo.description);
-    setEditPriority(todo.priority);
-    setEditTags(todo.tags);
-    setEditLinks(todo.links);
-    setEditDueAt(toLocalDatetimeInput(todo.dueAt));
-    setEditReminderAt(toLocalDatetimeInput(todo.reminderAt));
+  const drawerTodo = useMemo(
+    () =>
+      drawerTodoId !== null
+        ? todos.find((t) => t.id === drawerTodoId) ?? null
+        : null,
+    [todos, drawerTodoId],
+  );
+
+  const openDrawer = useCallback((todo: Todo, tab: DrawerTab = 'details') => {
+    setDrawerInitialTab(tab);
+    setDrawerTodoId(todo.id);
     setFocusedId(todo.id);
   }, []);
 
-  const cancelEditing = useCallback(() => {
-    setEditingId(null);
-    setEditTitle('');
-    setEditDescription('');
-    setEditPriority('medium');
-    setEditTags([]);
-    setEditLinks([]);
-    setEditDueAt('');
-    setEditReminderAt('');
+  const closeDrawer = useCallback(() => {
+    setDrawerTodoId(null);
   }, []);
 
-  const handleSaveEdit = async (id: number) => {
-    const trimmedTitle = editTitle.trim();
-    if (!trimmedTitle) {
-      setError('Task title cannot be empty.');
-      return;
-    }
+  const handleSaveDrawer = useCallback(
+    async (
+      id: number,
+      patch: {
+        title: string;
+        description: string;
+        priority: TodoPriority;
+        recurrence: TodoRecurrence | null;
+        tags: TodoTag[];
+        links: TodoLink[];
+        subtasks: TodoSubtask[];
+        dueAt: string | null;
+        reminderAt: string | null;
+      },
+    ) => {
+      setSavingId(id);
+      setError(null);
 
-    setSavingId(id);
-    setError(null);
+      try {
+        const res = await apiFetch(`/api/todos/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json()) as { todo?: Todo; error?: string };
+        if (!res.ok || !data.todo) {
+          throw new Error(data.error || 'Failed to save changes.');
+        }
 
-    try {
-      const res = await apiFetch(`/api/todos/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          title: trimmedTitle,
-          description: editDescription.trim(),
-          priority: editPriority,
-          tags: editTags,
-          links: editLinks,
-          dueAt: fromLocalDatetimeInput(editDueAt),
-          reminderAt: fromLocalDatetimeInput(editReminderAt),
-        }),
-      });
-      const data = (await res.json()) as { todo?: Todo; error?: string };
-      if (!res.ok || !data.todo) {
-        throw new Error(data.error || 'Failed to save changes.');
+        setTodos((prev) => prev.map((item) => (item.id === id ? data.todo! : item)));
+        setDrawerTodoId(null);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to save changes.');
+      } finally {
+        setSavingId(null);
       }
+    },
+    [],
+  );
 
-      setTodos((prev) => prev.map((item) => (item.id === id ? data.todo! : item)));
-      cancelEditing();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to save changes.');
-    } finally {
-      setSavingId(null);
-    }
-  };
+  const handleQuickSubtasksChange = useCallback(
+    async (id: number, subtasks: TodoSubtask[]) => {
+      const previous = todos;
+      setTodos((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, subtasks } : item)),
+      );
+      setError(null);
+
+      try {
+        const res = await apiFetch(`/api/todos/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ subtasks }),
+        });
+        const data = (await res.json()) as { todo?: Todo; error?: string };
+        if (!res.ok || !data.todo) {
+          throw new Error(data.error || 'Failed to update subtasks.');
+        }
+        setTodos((prev) =>
+          prev.map((item) => (item.id === id ? data.todo! : item)),
+        );
+      } catch (err: unknown) {
+        setTodos(previous);
+        setError(err instanceof Error ? err.message : 'Failed to update subtasks.');
+      }
+    },
+    [todos],
+  );
 
   const handleDeleteTodo = useCallback(
     async (id: number) => {
@@ -854,8 +1306,8 @@ export function App() {
         }
 
         setTodos((prev) => prev.filter((item) => item.id !== id));
-        if (editingId === id) {
-          cancelEditing();
+        if (drawerTodoId === id) {
+          setDrawerTodoId(null);
         }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Failed to delete task.');
@@ -863,7 +1315,7 @@ export function App() {
         setDeletingId(null);
       }
     },
-    [editingId, cancelEditing],
+    [drawerTodoId],
   );
 
   const handleClearCompleted = useCallback(async () => {
@@ -967,6 +1419,7 @@ export function App() {
         });
         const data = (await res.json()) as {
           todos?: Todo[];
+          createdTodos?: Todo[];
           deletedIds?: number[];
           error?: string;
         };
@@ -981,7 +1434,15 @@ export function App() {
           lastSelectedIdRef.current = null;
         } else if (data.todos) {
           const updatedMap = new Map(data.todos.map((t) => [t.id, t]));
-          setTodos((prev) => prev.map((t) => updatedMap.get(t.id) ?? t));
+          const spawned = (data.createdTodos ?? []).filter(
+            (s) => !updatedMap.has(s.id),
+          );
+          setTodos((prev) => {
+            const next = prev.map((t) => updatedMap.get(t.id) ?? t);
+            const existingIds = new Set(next.map((t) => t.id));
+            const uniqueSpawned = spawned.filter((s) => !existingIds.has(s.id));
+            return uniqueSpawned.length > 0 ? [...uniqueSpawned, ...next] : next;
+          });
         }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Batch action failed.');
@@ -1074,9 +1535,9 @@ export function App() {
         tag === 'input' || tag === 'textarea' || target?.isContentEditable;
 
       if (e.key === 'Escape') {
-        if (editingId !== null) {
+        if (drawerTodoId !== null) {
           e.preventDefault();
-          cancelEditing();
+          closeDrawer();
         } else if (selectedIds.size > 0) {
           e.preventDefault();
           handleClearSelection();
@@ -1086,6 +1547,7 @@ export function App() {
         return;
       }
 
+      if (drawerTodoId !== null) return;
       if (isTyping) return;
       if (activeTab !== 'workspace') return;
 
@@ -1124,7 +1586,7 @@ export function App() {
         handleToggleSelect(focusedTodo.id, e.shiftKey);
       } else if ((e.key === 'e' || e.key === 'Enter') && focusedTodo) {
         e.preventDefault();
-        startEditing(focusedTodo);
+        openDrawer(focusedTodo);
       } else if ((e.key === 'Backspace' || e.key === 'Delete') && focusedTodo) {
         e.preventDefault();
         void handleDeleteTodo(focusedTodo.id);
@@ -1155,16 +1617,16 @@ export function App() {
   }, [
     activeTab,
     paletteOpen,
-    editingId,
+    drawerTodoId,
     selectedIds.size,
     filteredTodos,
     focusedId,
-    cancelEditing,
+    closeDrawer,
     handleClearSelection,
     handleToggleSelect,
     moveFocusedByOffset,
     handleToggleCompleted,
-    startEditing,
+    openDrawer,
     handleDeleteTodo,
     handleFocusComposer,
     toggleTheme,
@@ -1284,10 +1746,34 @@ export function App() {
         },
       },
       {
-        id: 'switch-tab',
-        label: activeTab === 'workspace' ? 'Open REST API runner' : 'Open task workspace',
+        id: 'open-workspace',
+        label: 'Open task workspace',
         group: 'Navigation',
-        run: () => setActiveTab(activeTab === 'workspace' ? 'api' : 'workspace'),
+        run: () => setActiveTab('workspace'),
+      },
+      {
+        id: 'open-analytics',
+        label: 'Open productivity analytics',
+        group: 'Navigation',
+        run: () => setActiveTab('analytics'),
+      },
+      {
+        id: 'open-api',
+        label: 'Open REST API runner',
+        group: 'Navigation',
+        run: () => setActiveTab('api'),
+      },
+      {
+        id: 'export-tasks-csv',
+        label: `Export visible tasks as CSV (${filteredTodos.length})`,
+        group: 'Export',
+        run: () => exportTodosAsCsv(filteredTodos, filter),
+      },
+      {
+        id: 'export-tasks-json',
+        label: `Export visible tasks as JSON (${filteredTodos.length})`,
+        group: 'Export',
+        run: () => exportTodosAsJson(filteredTodos, filter),
       },
     ];
 
@@ -1313,12 +1799,12 @@ export function App() {
         },
         {
           id: 'edit-focused',
-          label: `Edit "${focusedTodo.title}"`,
+          label: `Open details for "${focusedTodo.title}"`,
           group: 'Selected Task',
           shortcut: 'E',
           run: () => {
             setActiveTab('workspace');
-            startEditing(focusedTodo);
+            openDrawer(focusedTodo);
           },
         },
         {
@@ -1366,6 +1852,7 @@ export function App() {
           setTagFilter(null);
           setSearchQuery('');
           setFocusedId(todo.id);
+          openDrawer(todo);
         },
       });
     }
@@ -1373,18 +1860,19 @@ export function App() {
     return items;
   }, [
     todos,
+    filteredTodos,
+    filter,
     focusedId,
     selectedIds,
     allVisibleSelected,
     theme,
-    activeTab,
     counts.completed,
     handleFocusComposer,
     toggleTheme,
     handleToggleSelectAllVisible,
     handleToggleSelect,
     handleToggleCompleted,
-    startEditing,
+    openDrawer,
     moveFocusedByOffset,
     handleDeleteTodo,
     handleClearCompleted,
@@ -1420,6 +1908,17 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('analytics')}
+              className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                activeTab === 'analytics'
+                  ? 'text-slate-900 dark:text-slate-100 border-slate-900 dark:border-slate-100'
+                  : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Analytics
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('api')}
               className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                 activeTab === 'api'
@@ -1447,6 +1946,21 @@ export function App() {
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-6">
         {activeTab === 'api' ? (
           <ApiReference onDataMutated={() => void loadTodos(true)} />
+        ) : activeTab === 'analytics' ? (
+          <StatsDashboard
+            todos={todos}
+            loading={loading}
+            refreshing={refreshing}
+            nowMs={nowMs}
+            theme={theme}
+            onRefresh={() => void loadTodos(true)}
+            onCreateFirstTask={handleFocusComposer}
+            onNavigateWorkspace={({ filter: nextFilter, tag: nextTag }) => {
+              if (nextFilter !== undefined) setFilter(nextFilter);
+              if (nextTag !== undefined) setTagFilter(nextTag);
+              setActiveTab('workspace');
+            }}
+          />
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-[230px_1fr] gap-7 items-start">
             {/* Left Sidebar */}
@@ -1676,7 +2190,39 @@ export function App() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {pomodoro.todoId !== null &&
+                    (pomodoro.running ||
+                      pomodoro.remainingSec < POMODORO_PRESETS[pomodoro.mode].seconds) && (() => {
+                      const activeTimerTodo = todos.find((t) => t.id === pomodoro.todoId);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (activeTimerTodo) {
+                              openDrawer(activeTimerTodo, 'details');
+                            }
+                          }}
+                          title="Open active Pomodoro task"
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                            pomodoro.running
+                              ? 'text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800'
+                              : 'text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <Timer className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-mono">
+                            {formatCountdown(pomodoro.remainingSec)}
+                          </span>
+                          {activeTimerTodo && (
+                            <span className="max-w-[120px] truncate hidden sm:inline">
+                              · {activeTimerTodo.title}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })()}
+
                   <button
                     type="button"
                     onClick={() => setPaletteOpen(true)}
@@ -1684,6 +2230,28 @@ export function App() {
                   >
                     <Command className="w-3.5 h-3.5" />
                     Commands
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => exportTodosAsCsv(filteredTodos, filter)}
+                    disabled={filteredTodos.length === 0}
+                    title="Export visible tasks as CSV"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    CSV
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => exportTodosAsJson(filteredTodos, filter)}
+                    disabled={filteredTodos.length === 0}
+                    title="Export visible tasks as JSON"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    JSON
                   </button>
 
                   <button
@@ -1811,7 +2379,7 @@ export function App() {
                     type="text"
                     value={newTitle}
                     onChange={(e) => setNewTitle(e.target.value)}
-                    placeholder="Quick add task... (press N)"
+                    placeholder='Quick add task... try "Ship release tomorrow 5pm !high #api"'
                     maxLength={200}
                     className="flex-1 min-w-[180px] px-3 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
                   />
@@ -1839,9 +2407,18 @@ export function App() {
                   >
                     {showNewDetails
                       ? 'Hide details'
-                      : newTags.length + newLinks.length > 0
-                        ? `Details (${newTags.length + newLinks.length})`
-                        : 'Tags, links & schedule'}
+                      : newTags.length +
+                            newLinks.length +
+                            newSubtasks.length +
+                            (newRecurrence ? 1 : 0) >
+                          0
+                        ? `Details (${
+                            newTags.length +
+                            newLinks.length +
+                            newSubtasks.length +
+                            (newRecurrence ? 1 : 0)
+                          })`
+                        : 'Subtasks, repeat & links'}
                   </button>
                   <button
                     type="submit"
@@ -1851,6 +2428,51 @@ export function App() {
                     {creating ? 'Adding...' : 'Add'}
                   </button>
                 </div>
+
+                {newTitle.trim().length > 0 &&
+                  ((smartParseEnabled && parsedQuickTask?.tokensFound) ||
+                    !smartParseEnabled) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 rounded-lg text-xs">
+                      {smartParseEnabled && parsedQuickTask?.tokensFound ? (
+                        <>
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 shrink-0">
+                              <Sparkles className="w-3 h-3" />
+                              Parsed:
+                            </span>
+                            {parsedQuickTask.matchedLabels.map((lbl) => (
+                              <span
+                                key={lbl}
+                                className="px-1.5 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                              >
+                                {lbl}
+                              </span>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSmartParseEnabled(false)}
+                            className="text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 underline underline-offset-2 shrink-0"
+                          >
+                            Keep raw text
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Smart natural-language parsing paused for this task
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSmartParseEnabled(true)}
+                            className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+                          >
+                            Enable smart tokens
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                 {showNewDetails && (
                   <div className="space-y-3 pt-1">
@@ -1863,7 +2485,7 @@ export function App() {
                         rows={2}
                         value={newDescription}
                         onChange={(e) => setNewDescription(e.target.value)}
-                        placeholder="Optional description or steps..."
+                        placeholder="Optional description or notes..."
                         maxLength={5000}
                         className="w-full px-3 py-2 text-sm text-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600 resize-y"
                       />
@@ -1871,17 +2493,59 @@ export function App() {
 
                     <div>
                       <label
-                        htmlFor="new-todo-tags"
+                        htmlFor="new-todo-subtasks"
                         className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                       >
-                        Tags (optional)
+                        Subtask checklist (optional)
                       </label>
-                      <TagEditor
-                        inputId="new-todo-tags"
-                        tags={newTags}
-                        onChange={setNewTags}
-                        availableTags={allTagItems}
+                      <SubtaskEditor
+                        inputId="new-todo-subtasks"
+                        subtasks={newSubtasks}
+                        onChange={setNewSubtasks}
                       />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="new-todo-tags"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Tags (optional)
+                        </label>
+                        <TagEditor
+                          inputId="new-todo-tags"
+                          tags={newTags}
+                          onChange={setNewTags}
+                          availableTags={allTagItems}
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="new-todo-recurrence"
+                          className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                        >
+                          Recurring schedule (optional)
+                        </label>
+                        <select
+                          id="new-todo-recurrence"
+                          value={newRecurrence ?? ''}
+                          onChange={(e) =>
+                            setNewRecurrence(
+                              e.target.value ? (e.target.value as TodoRecurrence) : null,
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:border-blue-600"
+                        >
+                          <option value="">Does not repeat</option>
+                          {RECURRENCE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
 
                     <div>
@@ -2193,13 +2857,12 @@ export function App() {
                       )}
 
                       {group.items.map((todo) => {
-                        const isEditing = editingId === todo.id;
-                        const isSaving = savingId === todo.id;
+                        const isDrawerOpen = drawerTodoId === todo.id;
                         const isDeleting = deletingId === todo.id;
                         const isFocused = focusedId === todo.id;
                         const isSelected = selectedIds.has(todo.id);
                         const canDrag =
-                          !isEditing && sortBy === 'manual' && groupBy === 'none';
+                          !isDrawerOpen && sortBy === 'manual' && groupBy === 'none';
                         const isDragTarget =
                           canDrag && dragOverId === todo.id && draggedId !== todo.id;
                         const deadline = getDeadlineInfo(todo, nowMs);
@@ -2208,6 +2871,10 @@ export function App() {
                           !todo.completed &&
                           todo.reminderAt !== null &&
                           new Date(todo.reminderAt).getTime() <= nowMs;
+                        const subCompleted = todo.subtasks.filter(
+                          (s) => s.completed,
+                        ).length;
+                        const subTotal = todo.subtasks.length;
 
                         return (
                           <div
@@ -2247,426 +2914,301 @@ export function App() {
                                 ? 'border-t-2 border-t-blue-600 bg-blue-50/50 dark:bg-blue-950/30'
                                 : ''
                             } ${
-                              isSelected
-                                ? 'bg-blue-50/60 dark:bg-blue-950/25'
-                                : isFocused
-                                  ? 'bg-slate-50/90 dark:bg-slate-800/50 ring-1 ring-inset ring-blue-600/35 dark:ring-blue-500/40'
-                                  : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
+                              isDrawerOpen
+                                ? 'bg-blue-50/70 dark:bg-blue-950/35 ring-1 ring-inset ring-blue-600/40'
+                                : isSelected
+                                  ? 'bg-blue-50/60 dark:bg-blue-950/25'
+                                  : isFocused
+                                    ? 'bg-slate-50/90 dark:bg-slate-800/50 ring-1 ring-inset ring-blue-600/35 dark:ring-blue-500/40'
+                                    : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
                             } ${draggedId === todo.id ? 'opacity-50' : ''}`}
                           >
-                            {isEditing ? (
-                              <div className="space-y-3 py-1">
-                                <div className="grid grid-cols-1 sm:grid-cols-[1fr_170px] gap-2.5">
-                                  <div>
-                                    <label
-                                      htmlFor={`edit-title-${todo.id}`}
-                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                    >
-                                      Title
-                                    </label>
-                                    <input
-                                      id={`edit-title-${todo.id}`}
-                                      type="text"
-                                      autoFocus
-                                      value={editTitle}
-                                      onChange={(e) => setEditTitle(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter' && !e.shiftKey) {
-                                          e.preventDefault();
-                                          void handleSaveEdit(todo.id);
-                                        }
-                                      }}
-                                      maxLength={200}
-                                      className="w-full px-3 py-1.5 text-sm font-medium text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
-                                    />
-                                  </div>
-
-                                  <div>
-                                    <label
-                                      htmlFor={`edit-priority-${todo.id}`}
-                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                    >
-                                      Priority
-                                    </label>
-                                    <select
-                                      id={`edit-priority-${todo.id}`}
-                                      value={editPriority}
-                                      onChange={(e) =>
-                                        setEditPriority(e.target.value as TodoPriority)
-                                      }
-                                      className="w-full px-2.5 py-1.5 text-sm text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
-                                    >
-                                      {(['urgent', 'high', 'medium', 'low'] as const).map(
-                                        (p) => (
-                                          <option key={p} value={p}>
-                                            {PRIORITY_META[p].label}
-                                          </option>
-                                        ),
-                                      )}
-                                    </select>
-                                  </div>
-                                </div>
-
-                                <div>
-                                  <label
-                                    htmlFor={`edit-desc-${todo.id}`}
-                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                            <div className="flex items-start gap-2">
+                              <div className="pt-2 shrink-0 flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleSelect(todo.id, e.shiftKey);
+                                  }}
+                                  onChange={() => {}}
+                                  aria-label={`Select "${todo.title}"`}
+                                  className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600 cursor-pointer"
+                                />
+                                {canDrag && (
+                                  <span
+                                    title="Drag to reorder"
+                                    aria-hidden="true"
+                                    className="text-slate-400 dark:text-slate-600 hover:text-slate-600 dark:hover:text-slate-400 cursor-grab active:cursor-grabbing"
                                   >
-                                    Description
-                                  </label>
-                                  <textarea
-                                    id={`edit-desc-${todo.id}`}
-                                    rows={2}
-                                    value={editDescription}
-                                    onChange={(e) => setEditDescription(e.target.value)}
-                                    maxLength={5000}
-                                    className="w-full px-3 py-1.5 text-sm text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
-                                  />
-                                </div>
-
-                                <div>
-                                  <label
-                                    htmlFor={`edit-tags-${todo.id}`}
-                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                  >
-                                    Tags
-                                  </label>
-                                  <TagEditor
-                                    inputId={`edit-tags-${todo.id}`}
-                                    tags={editTags}
-                                    onChange={setEditTags}
-                                    availableTags={allTagItems}
-                                  />
-                                </div>
-
-                                <div>
-                                  <label
-                                    htmlFor={`edit-links-${todo.id}`}
-                                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                  >
-                                    Reference links
-                                  </label>
-                                  <LinkEditor
-                                    inputId={`edit-links-${todo.id}`}
-                                    links={editLinks}
-                                    onChange={setEditLinks}
-                                  />
-                                </div>
-
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                  <div>
-                                    <label
-                                      htmlFor={`edit-due-${todo.id}`}
-                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                    >
-                                      Due date
-                                    </label>
-                                    <div className="flex items-center gap-1.5">
-                                      <input
-                                        id={`edit-due-${todo.id}`}
-                                        type="datetime-local"
-                                        value={editDueAt}
-                                        onChange={(e) => setEditDueAt(e.target.value)}
-                                        className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
-                                      />
-                                      {editDueAt && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditDueAt('')}
-                                          className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
-                                        >
-                                          Clear
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  <div>
-                                    <label
-                                      htmlFor={`edit-reminder-${todo.id}`}
-                                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                                    >
-                                      Reminder
-                                    </label>
-                                    <div className="flex items-center gap-1.5">
-                                      <input
-                                        id={`edit-reminder-${todo.id}`}
-                                        type="datetime-local"
-                                        value={editReminderAt}
-                                        onChange={(e) => setEditReminderAt(e.target.value)}
-                                        className="flex-1 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 tabular-nums"
-                                      />
-                                      {editReminderAt && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditReminderAt('')}
-                                          className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
-                                        >
-                                          Clear
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    disabled={isSaving || !editTitle.trim()}
-                                    onClick={() => void handleSaveEdit(todo.id)}
-                                    className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 dark:bg-blue-600 rounded-lg hover:bg-slate-800 dark:hover:bg-blue-500 disabled:opacity-50 transition-colors"
-                                  >
-                                    {isSaving ? 'Saving...' : 'Save'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isSaving}
-                                    onClick={cancelEditing}
-                                    className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
+                                    <GripVertical className="w-4 h-4" />
+                                  </span>
+                                )}
                               </div>
-                            ) : (
-                              <div className="flex items-start gap-2">
-                                <div className="pt-2 shrink-0 flex items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={isSelected}
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleToggleCompleted(todo);
+                                }}
+                                aria-label={
+                                  todo.completed
+                                    ? `Mark "${todo.title}" as active`
+                                    : `Mark "${todo.title}" as complete`
+                                }
+                                aria-pressed={todo.completed}
+                                className="w-8 h-8 flex items-center justify-center rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                              >
+                                <span
+                                  className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                                    todo.completed
+                                      ? 'bg-emerald-600 border-emerald-600 text-white'
+                                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-transparent hover:border-slate-400 dark:hover:border-slate-500'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3 stroke-[2.5]" />
+                                </span>
+                              </button>
+
+                              <div className="flex-1 min-w-0 pt-0.5">
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                  <button
+                                    type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      handleToggleSelect(todo.id, e.shiftKey);
+                                      openDrawer(todo);
                                     }}
-                                    onChange={() => {}}
-                                    aria-label={`Select "${todo.title}"`}
-                                    className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-700 accent-blue-600 cursor-pointer"
-                                  />
-                                  {canDrag && (
+                                    className={`text-left text-sm font-medium leading-snug break-words hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
+                                      todo.completed
+                                        ? 'line-through text-slate-400 dark:text-slate-500'
+                                        : 'text-slate-900 dark:text-slate-100'
+                                    }`}
+                                  >
+                                    {todo.title}
+                                  </button>
+
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${priorityMeta.badgeClass}`}
+                                  >
                                     <span
-                                      title="Drag to reorder"
-                                      aria-hidden="true"
-                                      className="text-slate-400 dark:text-slate-600 hover:text-slate-600 dark:hover:text-slate-400 cursor-grab active:cursor-grabbing"
+                                      className={`w-1.5 h-1.5 rounded-full ${priorityMeta.dotClass}`}
+                                    />
+                                    {priorityMeta.label}
+                                  </span>
+
+                                  {todo.recurrence && (
+                                    <span
+                                      title={RECURRENCE_META[todo.recurrence].label}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-violet-800 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/50 border-violet-200 dark:border-violet-900/80 whitespace-nowrap"
                                     >
-                                      <GripVertical className="w-4 h-4" />
+                                      <Repeat className="w-3 h-3 shrink-0" />
+                                      {RECURRENCE_META[todo.recurrence].shortLabel}
                                     </span>
                                   )}
+
+                                  {subTotal > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openDrawer(todo);
+                                      }}
+                                      title="Inspect subtask checklist"
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border tabular-nums whitespace-nowrap transition-colors ${
+                                        subCompleted === subTotal
+                                          ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900/80'
+                                          : 'text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                      }`}
+                                    >
+                                      <ListChecks className="w-3 h-3 shrink-0" />
+                                      {subCompleted}/{subTotal}
+                                    </button>
+                                  )}
+
+                                  {deadline && deadline.status === 'overdue' && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-900/80 tabular-nums whitespace-nowrap">
+                                      <AlertCircle className="w-3 h-3 shrink-0" />
+                                      {deadline.label}
+                                    </span>
+                                  )}
+
+                                  {deadline && deadline.status === 'upcoming' && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-900/80 tabular-nums whitespace-nowrap">
+                                      <Clock className="w-3 h-3 shrink-0" />
+                                      {deadline.label}
+                                    </span>
+                                  )}
+
+                                  {deadline && deadline.status === 'scheduled' && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
+                                      <Calendar className="w-3 h-3 shrink-0" />
+                                      {deadline.label}
+                                    </span>
+                                  )}
+
+                                  {!todo.completed && todo.reminderAt && (
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border tabular-nums whitespace-nowrap ${
+                                        reminderDue
+                                          ? 'text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-900/80'
+                                          : 'text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
+                                      }`}
+                                    >
+                                      <Bell className="w-3 h-3 shrink-0" />
+                                      {reminderDue
+                                        ? `Reminder active · ${formatTimestamp(todo.reminderAt)}`
+                                        : `Remind ${formatTimestamp(todo.reminderAt)}`}
+                                    </span>
+                                  )}
+
+                                  {(todo.commentCount ?? 0) > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openDrawer(todo, 'timeline');
+                                      }}
+                                      title="Open comments and audit history"
+                                      className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 tabular-nums shrink-0 transition-colors"
+                                    >
+                                      <MessageSquare className="w-3 h-3 shrink-0" />
+                                      {todo.commentCount}
+                                    </button>
+                                  )}
+
+                                  <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                                    <span className="font-mono">#{todo.id}</span>
+                                    <span className="mx-1.5" aria-hidden="true">·</span>
+                                    <span
+                                      className={
+                                        todo.completed
+                                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                          : ''
+                                      }
+                                    >
+                                      {todo.completed ? 'Completed' : 'Active'}
+                                    </span>
+                                    {deadline && deadline.status === 'completed' && (
+                                      <>
+                                        <span className="mx-1.5" aria-hidden="true">·</span>
+                                        <span>{deadline.label}</span>
+                                      </>
+                                    )}
+                                    <span className="mx-1.5" aria-hidden="true">·</span>
+                                    <span>{formatTimestamp(todo.updatedAt)}</span>
+                                  </span>
                                 </div>
 
+                                {todo.description && (
+                                  <p
+                                    className={`mt-0.5 text-xs leading-relaxed break-words line-clamp-2 ${
+                                      todo.completed
+                                        ? 'text-slate-400 dark:text-slate-500'
+                                        : 'text-slate-600 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {todo.description}
+                                  </p>
+                                )}
+
+                                {todo.tags.length > 0 && (
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                    {todo.tags.map((tag) => {
+                                      const style = getTagStyle(tag.color);
+                                      const activeTag =
+                                        tagFilter !== null &&
+                                        tagFilter.toLowerCase() === tag.name.toLowerCase();
+                                      return (
+                                        <button
+                                          key={tag.name}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setTagFilter((prev) =>
+                                              prev &&
+                                              prev.toLowerCase() ===
+                                                tag.name.toLowerCase()
+                                                ? null
+                                                : tag.name,
+                                            );
+                                          }}
+                                          title={`Filter by tag "${tag.name}"`}
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${style.chipClass} ${
+                                            activeTag
+                                              ? 'ring-1 ring-slate-900 dark:ring-white'
+                                              : ''
+                                          }`}
+                                        >
+                                          <span
+                                            className={`w-1.5 h-1.5 rounded-full ${style.swatchClass}`}
+                                          />
+                                          {tag.name}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {todo.links.length > 0 && (
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                    {todo.links.map((link) => {
+                                      const preview = getLinkPreview(link);
+                                      if (!preview) return null;
+                                      return (
+                                        <a
+                                          key={preview.href}
+                                          href={preview.href}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => e.stopPropagation()}
+                                          title={preview.href}
+                                          className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors max-w-full"
+                                        >
+                                          <LinkKindIcon kind={preview.kind} />
+                                          <span className="truncate max-w-[180px]">
+                                            {preview.primaryText}
+                                          </span>
+                                          {preview.secondaryText && (
+                                            <span className="text-slate-400 dark:text-slate-500 truncate max-w-[140px]">
+                                              · {preview.secondaryText}
+                                            </span>
+                                          )}
+                                          <ExternalLink className="w-3 h-3 shrink-0 text-slate-400 dark:text-slate-500" />
+                                        </a>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-0.5 shrink-0">
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    void handleToggleCompleted(todo);
+                                    openDrawer(todo);
                                   }}
-                                  aria-label={
-                                    todo.completed
-                                      ? `Mark "${todo.title}" as active`
-                                      : `Mark "${todo.title}" as complete`
-                                  }
-                                  aria-pressed={todo.completed}
-                                  className="w-8 h-8 flex items-center justify-center rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                                  aria-label={`Open details for "${todo.title}"`}
+                                  className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
                                 >
-                                  <span
-                                    className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
-                                      todo.completed
-                                        ? 'bg-emerald-600 border-emerald-600 text-white'
-                                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-transparent hover:border-slate-400 dark:hover:border-slate-500'
-                                    }`}
-                                  >
-                                    <Check className="w-3 h-3 stroke-[2.5]" />
-                                  </span>
+                                  <Pencil className="w-3.5 h-3.5" />
                                 </button>
-
-                                <div className="flex-1 min-w-0 pt-0.5">
-                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                                    <span
-                                      className={`text-sm font-medium leading-snug break-words ${
-                                        todo.completed
-                                          ? 'line-through text-slate-400 dark:text-slate-500'
-                                          : 'text-slate-900 dark:text-slate-100'
-                                      }`}
-                                    >
-                                      {todo.title}
-                                    </span>
-
-                                    <span
-                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${priorityMeta.badgeClass}`}
-                                    >
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full ${priorityMeta.dotClass}`}
-                                      />
-                                      {priorityMeta.label}
-                                    </span>
-
-                                    {deadline && deadline.status === 'overdue' && (
-                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-900/80 tabular-nums whitespace-nowrap">
-                                        <AlertCircle className="w-3 h-3 shrink-0" />
-                                        {deadline.label}
-                                      </span>
-                                    )}
-
-                                    {deadline && deadline.status === 'upcoming' && (
-                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-900/80 tabular-nums whitespace-nowrap">
-                                        <Clock className="w-3 h-3 shrink-0" />
-                                        {deadline.label}
-                                      </span>
-                                    )}
-
-                                    {deadline && deadline.status === 'scheduled' && (
-                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 tabular-nums whitespace-nowrap">
-                                        <Calendar className="w-3 h-3 shrink-0" />
-                                        {deadline.label}
-                                      </span>
-                                    )}
-
-                                    {!todo.completed && todo.reminderAt && (
-                                      <span
-                                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border tabular-nums whitespace-nowrap ${
-                                          reminderDue
-                                            ? 'text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-900/80'
-                                            : 'text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                                        }`}
-                                      >
-                                        <Bell className="w-3 h-3 shrink-0" />
-                                        {reminderDue
-                                          ? `Reminder active · ${formatTimestamp(todo.reminderAt)}`
-                                          : `Remind ${formatTimestamp(todo.reminderAt)}`}
-                                      </span>
-                                    )}
-
-                                    <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
-                                      <span className="font-mono">#{todo.id}</span>
-                                      <span className="mx-1.5" aria-hidden="true">·</span>
-                                      <span
-                                        className={
-                                          todo.completed
-                                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                            : ''
-                                        }
-                                      >
-                                        {todo.completed ? 'Completed' : 'Active'}
-                                      </span>
-                                      {deadline && deadline.status === 'completed' && (
-                                        <>
-                                          <span className="mx-1.5" aria-hidden="true">·</span>
-                                          <span>{deadline.label}</span>
-                                        </>
-                                      )}
-                                      <span className="mx-1.5" aria-hidden="true">·</span>
-                                      <span>{formatTimestamp(todo.updatedAt)}</span>
-                                    </span>
-                                  </div>
-
-                                  {todo.description && (
-                                    <p
-                                      className={`mt-0.5 text-xs leading-relaxed break-words ${
-                                        todo.completed
-                                          ? 'text-slate-400 dark:text-slate-500'
-                                          : 'text-slate-600 dark:text-slate-400'
-                                      }`}
-                                    >
-                                      {todo.description}
-                                    </p>
-                                  )}
-
-                                  {todo.tags.length > 0 && (
-                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                                      {todo.tags.map((tag) => {
-                                        const style = getTagStyle(tag.color);
-                                        const activeTag =
-                                          tagFilter !== null &&
-                                          tagFilter.toLowerCase() === tag.name.toLowerCase();
-                                        return (
-                                          <button
-                                            key={tag.name}
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              setTagFilter((prev) =>
-                                                prev &&
-                                                prev.toLowerCase() ===
-                                                  tag.name.toLowerCase()
-                                                  ? null
-                                                  : tag.name,
-                                              );
-                                            }}
-                                            title={`Filter by tag "${tag.name}"`}
-                                            className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${style.chipClass} ${
-                                              activeTag
-                                                ? 'ring-1 ring-slate-900 dark:ring-white'
-                                                : ''
-                                            }`}
-                                          >
-                                            <span
-                                              className={`w-1.5 h-1.5 rounded-full ${style.swatchClass}`}
-                                            />
-                                            {tag.name}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-
-                                  {todo.links.length > 0 && (
-                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                                      {todo.links.map((link) => {
-                                        const preview = getLinkPreview(link);
-                                        if (!preview) return null;
-                                        return (
-                                          <a
-                                            key={preview.href}
-                                            href={preview.href}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            onClick={(e) => e.stopPropagation()}
-                                            title={preview.href}
-                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md transition-colors max-w-full"
-                                          >
-                                            <LinkKindIcon kind={preview.kind} />
-                                            <span className="truncate max-w-[180px]">
-                                              {preview.primaryText}
-                                            </span>
-                                            {preview.secondaryText && (
-                                              <span className="text-slate-400 dark:text-slate-500 truncate max-w-[140px]">
-                                                · {preview.secondaryText}
-                                              </span>
-                                            )}
-                                            <ExternalLink className="w-3 h-3 shrink-0 text-slate-400 dark:text-slate-500" />
-                                          </a>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-
-                                <div className="flex items-center gap-0.5 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      startEditing(todo);
-                                    }}
-                                    aria-label={`Edit "${todo.title}"`}
-                                    className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isDeleting}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleDeleteTodo(todo.id);
-                                    }}
-                                    aria-label={`Delete "${todo.title}"`}
-                                    className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors disabled:opacity-50"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteTodo(todo.id);
+                                  }}
+                                  aria-label={`Delete "${todo.title}"`}
+                                  className="w-8 h-8 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors disabled:opacity-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
                               </div>
-                            )}
+                            </div>
                           </div>
                         );
                       })}
@@ -2679,6 +3221,42 @@ export function App() {
         )}
       </main>
 
+      <TaskDetailDrawer
+        todo={drawerTodo}
+        initialTab={drawerInitialTab}
+        saving={drawerTodo !== null && savingId === drawerTodo.id}
+        deleting={drawerTodo !== null && deletingId === drawerTodo.id}
+        availableTags={allTagItems}
+        comments={
+          drawerTodo ? timelinesByTodoId[drawerTodo.id]?.comments ?? [] : []
+        }
+        activities={
+          drawerTodo ? timelinesByTodoId[drawerTodo.id]?.activities ?? [] : []
+        }
+        timelineLoading={
+          drawerTodo !== null && timelineLoadingId === drawerTodo.id
+        }
+        timelineError={timelineError}
+        defaultAuthorName={defaultAuthorName}
+        pomodoro={pomodoro}
+        pomodoroActiveTitle={
+          pomodoro.todoId !== null
+            ? todos.find((t) => t.id === pomodoro.todoId)?.title ?? null
+            : null
+        }
+        loggingPomodoro={loggingPomodoro}
+        onStartOrTogglePomodoro={handleStartOrTogglePomodoro}
+        onSwitchPomodoroMode={handleSwitchPomodoroMode}
+        onResetPomodoro={handleResetPomodoro}
+        onLogPomodoro={handleLogPomodoro}
+        onAddComment={handleAddComment}
+        onDeleteComment={handleDeleteComment}
+        onClose={closeDrawer}
+        onSave={handleSaveDrawer}
+        onQuickSubtasksChange={handleQuickSubtasksChange}
+        onToggleCompleted={handleToggleCompleted}
+        onDelete={handleDeleteTodo}
+      />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
