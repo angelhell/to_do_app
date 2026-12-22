@@ -1,4 +1,4 @@
-import { asc, desc, eq, ilike, or, and } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, min, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import { todos, users, type TodoRecord } from './schema.ts';
 
@@ -7,6 +7,7 @@ export interface TodoDto {
   title: string;
   description: string;
   completed: boolean;
+  position: number;
   authorUid: string | null;
   insertedAt: string;
   updatedAt: string;
@@ -18,6 +19,7 @@ export function serializeTodo(row: TodoRecord): TodoDto {
     title: row.title,
     description: row.description,
     completed: row.completed,
+    position: row.position,
     authorUid: row.authorUid ?? null,
     insertedAt: row.insertedAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -68,7 +70,7 @@ export async function listTodos(filters?: { status?: string; q?: string }): Prom
       .select()
       .from(todos)
       .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(asc(todos.completed), desc(todos.updatedAt), desc(todos.id));
+      .orderBy(asc(todos.position), desc(todos.insertedAt), desc(todos.id));
 
     return rows.map(serializeTodo);
   } catch (error) {
@@ -95,12 +97,17 @@ export async function createTodo(input: {
 }): Promise<TodoDto> {
   try {
     const now = new Date();
+    const minResult = await db.select({ minPos: min(todos.position) }).from(todos);
+    const currentMin = minResult[0]?.minPos;
+    const nextPosition = typeof currentMin === 'number' ? currentMin - 1 : 0;
+
     const rows = await db
       .insert(todos)
       .values({
         title: input.title,
         description: input.description,
         completed: input.completed ?? false,
+        position: nextPosition,
         authorUid: input.authorUid ?? null,
         insertedAt: now,
         updatedAt: now,
@@ -138,6 +145,39 @@ export async function updateTodo(
     return rows[0] ? serializeTodo(rows[0]) : null;
   } catch (error) {
     console.error('Failed to update todo:', error);
+    throw new Error('Database operation failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function reorderTodos(orderedIds: number[]): Promise<number[]> {
+  try {
+    return await db.transaction(async (tx) => {
+      const existingRows = await tx
+        .select({ id: todos.id })
+        .from(todos)
+        .orderBy(asc(todos.position), desc(todos.insertedAt), desc(todos.id));
+
+      const existingSet = new Set(existingRows.map((r) => r.id));
+      const sanitizedOrder = orderedIds.filter((id) => existingSet.has(id));
+      const seen = new Set(sanitizedOrder);
+
+      for (const row of existingRows) {
+        if (!seen.has(row.id)) {
+          sanitizedOrder.push(row.id);
+        }
+      }
+
+      for (let index = 0; index < sanitizedOrder.length; index++) {
+        await tx
+          .update(todos)
+          .set({ position: index })
+          .where(eq(todos.id, sanitizedOrder[index]));
+      }
+
+      return sanitizedOrder;
+    });
+  } catch (error) {
+    console.error('Failed to reorder todos:', error);
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }

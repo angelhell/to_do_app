@@ -1,4 +1,4 @@
-import { boolean, pgTable, serial, text, timestamp } from 'drizzle-orm/pg-core';
+import { boolean, integer, pgTable, serial, text, timestamp } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -13,6 +13,7 @@ export const todos = pgTable('todos', {
   title: text('title').notNull(),
   description: text('description').notNull().default(''),
   completed: boolean('completed').notNull().default(false),
+  position: integer('position').notNull().default(0),
   authorUid: text('author_uid'),
   insertedAt: timestamp('inserted_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),

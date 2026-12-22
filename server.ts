@@ -1,15 +1,19 @@
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
 import {
   clearCompletedTodos,
   createTodo,
   deleteTodo,
   getTodoById,
   listTodos,
+  reorderTodos,
   updateTodo,
   upsertUser,
+  type TodoDto,
 } from './src/db/todos.ts';
 import { optionalAuth, type AuthRequest } from './src/middleware/auth.ts';
 
@@ -19,6 +23,14 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env['PORT']) || 3000;
 const HOST = '0.0.0.0';
 const IS_PROD = process.env['NODE_ENV'] === 'production';
+
+type SyncEvent =
+  | { type: 'presence:update'; activeCount: number }
+  | { type: 'todo:created'; todo: TodoDto }
+  | { type: 'todo:updated'; todo: TodoDto }
+  | { type: 'todo:deleted'; id: number }
+  | { type: 'todos:reordered'; orderedIds: number[] }
+  | { type: 'todos:cleared'; deletedCount: number };
 
 function parseTodoId(rawId: string | string[] | undefined): number | null {
   if (typeof rawId !== 'string' || !/^\d+$/.test(rawId)) {
@@ -30,6 +42,39 @@ function parseTodoId(rawId: string | string[] | undefined): number | null {
 
 async function startServer() {
   const app = express();
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  const broadcast = (event: SyncEvent) => {
+    const payload = JSON.stringify(event);
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
+  };
+
+  const broadcastPresence = () => {
+    let activeCount = 0;
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        activeCount += 1;
+      }
+    }
+    broadcast({ type: 'presence:update', activeCount });
+  };
+
+  wss.on('connection', (socket) => {
+    broadcastPresence();
+
+    socket.on('close', () => {
+      broadcastPresence();
+    });
+
+    socket.on('error', (err) => {
+      console.warn('WebSocket client error:', err.message);
+    });
+  });
 
   app.use(express.json({ limit: '64kb' }));
   app.use(express.urlencoded({ extended: false }));
@@ -50,10 +95,51 @@ async function startServer() {
     }
   });
 
+  // POST /api/todos/reorder
+  app.post('/api/todos/reorder', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawOrderedIds = body?.orderedIds;
+
+    if (!Array.isArray(rawOrderedIds) || rawOrderedIds.length === 0) {
+      res.status(400).json({ error: 'orderedIds must be a non-empty array of task IDs.' });
+      return;
+    }
+
+    if (rawOrderedIds.length > 2000) {
+      res.status(400).json({ error: 'Too many IDs in reorder payload.' });
+      return;
+    }
+
+    const orderedIds: number[] = [];
+    const seen = new Set<number>();
+    for (const item of rawOrderedIds) {
+      if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+        res.status(400).json({ error: 'orderedIds must contain valid positive integer IDs.' });
+        return;
+      }
+      if (!seen.has(item)) {
+        seen.add(item);
+        orderedIds.push(item);
+      }
+    }
+
+    try {
+      const finalOrder = await reorderTodos(orderedIds);
+      broadcast({ type: 'todos:reordered', orderedIds: finalOrder });
+      res.json({ orderedIds: finalOrder });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to reorder todos.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   // POST /api/todos/clear-completed
   app.post('/api/todos/clear-completed', async (_req: Request, res: Response) => {
     try {
       const deletedCount = await clearCompletedTodos();
+      if (deletedCount > 0) {
+        broadcast({ type: 'todos:cleared', deletedCount });
+      }
       res.json({ deletedCount });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to clear completed todos.';
@@ -132,6 +218,7 @@ async function startServer() {
         authorUid: req.user?.uid ?? null,
       });
 
+      broadcast({ type: 'todo:created', todo });
       res.status(201).json({ todo });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to create todo.';
@@ -198,6 +285,7 @@ async function startServer() {
         res.status(404).json({ error: 'Todo not found.' });
         return;
       }
+      broadcast({ type: 'todo:updated', todo: updated });
       res.json({ todo: updated });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to update todo.';
@@ -222,6 +310,7 @@ async function startServer() {
         res.status(404).json({ error: 'Todo not found.' });
         return;
       }
+      broadcast({ type: 'todo:deleted', id });
       res.json({ deleted: true, id });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to delete todo.';
@@ -237,7 +326,7 @@ async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -258,7 +347,7 @@ async function startServer() {
     res.status(500).send('Internal server error.');
   });
 
-  app.listen(PORT, HOST, () => {
+  server.listen(PORT, HOST, () => {
     console.log(`Todos server listening on http://${HOST}:${PORT}`);
   });
 }
