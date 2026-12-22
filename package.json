@@ -1,0 +1,19 @@
+{
+  "name": "todos",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.ts",
+    "build": "tsc --noEmit",
+    "lint": "tsc --noEmit",
+    "start": "node server.ts"
+  },
+  "dependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "ejs": "^7.0.2",
+    "express": "^5.3.0",
+    "typescript": "^7.1.2"
+  }
+}
