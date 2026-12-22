@@ -162,7 +162,61 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
   const [reminderAt, setReminderAt] = useState('');
 
   const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiScheduling, setAiScheduling] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [scheduleSuggestion, setScheduleSuggestion] = useState<{
+    dueAt: string | null;
+    reminderAt: string | null;
+    reasoning: string;
+  } | null>(null);
+
+  const handleAiSchedule = async () => {
+    if (!title.trim() || aiScheduling) return;
+    setAiScheduling(true);
+    setAiError(null);
+    setScheduleSuggestion(null);
+    try {
+      const res = await apiFetch('/api/ai/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: title.trim(),
+          description: description.trim(),
+          priority,
+          estimatedMinutes: parseInt(estimatedMinutes, 10) || 30,
+        }),
+      });
+      const data = (await res.json()) as {
+        dueAt?: string | null;
+        reminderAt?: string | null;
+        reasoning?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'AI smart scheduling failed.');
+      }
+      setScheduleSuggestion({
+        dueAt: data.dueAt || null,
+        reminderAt: data.reminderAt || null,
+        reasoning: data.reasoning || 'Recommended schedule based on your workload and priority.',
+      });
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'AI smart scheduling failed.');
+    } finally {
+      setAiScheduling(false);
+    }
+  };
+
+  const handleApplySchedule = () => {
+    if (!scheduleSuggestion) return;
+    if (scheduleSuggestion.dueAt) {
+      setDueAt(toLocalDatetimeInput(scheduleSuggestion.dueAt));
+    }
+    if (scheduleSuggestion.reminderAt) {
+      setReminderAt(toLocalDatetimeInput(scheduleSuggestion.reminderAt));
+    }
+    setScheduleSuggestion(null);
+  };
 
   const [commentBody, setCommentBody] = useState('');
   const [authorName, setAuthorName] = useState(defaultAuthorName);
@@ -613,7 +667,54 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
               </div>
 
               {/* Due Date & Reminder */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Due Date & Reminder
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAiSchedule}
+                    disabled={aiScheduling}
+                    className="px-2.5 py-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shadow-sm disabled:opacity-50 transition-all cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {aiScheduling ? 'Scheduling...' : 'AI Smart Schedule'}
+                  </button>
+                </div>
+
+                {scheduleSuggestion && (
+                  <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 rounded-xl space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        AI Schedule Recommendation
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setScheduleSuggestion(null)}
+                        className="text-indigo-500 hover:text-indigo-700 dark:hover:text-indigo-300 text-xs"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <p className="text-xs text-indigo-800 dark:text-indigo-300">
+                      {scheduleSuggestion.reasoning}
+                    </p>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleApplySchedule}
+                        className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium rounded-lg shadow-sm"
+                      >
+                        Apply Schedule
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
                 <div>
                   <label
                     htmlFor={`drawer-due-${todo.id}`}

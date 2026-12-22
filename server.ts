@@ -1105,6 +1105,78 @@ Description: ${description}`,
     }
   });
 
+  // POST /api/ai/schedule
+  app.post('/api/ai/schedule', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const description = typeof body?.description === 'string' ? body.description.trim() : '';
+    const priority = typeof body?.priority === 'string' ? body.priority : 'medium';
+    const estimatedMinutes = typeof body?.estimatedMinutes === 'number' ? body.estimatedMinutes : 30;
+
+    if (!title) {
+      res.status(400).json({ error: 'Task title is required for smart scheduling.' });
+      return;
+    }
+
+    try {
+      const allTodos = await listTodos();
+      const activeTodos = allTodos.filter(t => !t.completed).map(t => ({
+        title: t.title,
+        priority: t.priority,
+        dueAt: t.dueAt,
+        estimatedMinutes: t.estimatedMinutes,
+      }));
+
+      const nowIso = new Date().toISOString();
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: `Current Date/Time: ${nowIso}
+Task to Schedule:
+- Title: ${title}
+- Description: ${description}
+- Priority: ${priority}
+- Estimated Minutes: ${estimatedMinutes}
+
+Current Active Workload (existing tasks):
+${JSON.stringify(activeTodos.slice(0, 15), null, 2)}
+
+Recommend an optimal due date/time (dueAt) and reminder date/time (reminderAt) in ISO 8601 format (e.g. 2026-12-25T17:00:00.000Z), considering task priority (urgent = sooner, low = later), estimated effort, and current workload congestion. Also provide brief reasoning.`,
+        system_instruction:
+          'You are an expert AI productivity scheduler. Return JSON with keys: dueAt (ISO string or null), reminderAt (ISO string or null), reasoning (string explanation). All datetime strings must be valid ISO 8601 strings in the future relative to current time.',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              dueAt: {
+                type: 'string',
+                description: 'Recommended due datetime in ISO 8601 format',
+              },
+              reminderAt: {
+                type: 'string',
+                description: 'Recommended reminder datetime in ISO 8601 format',
+              },
+              reasoning: {
+                type: 'string',
+                description: 'Explanation for why this schedule was recommended',
+              },
+            },
+            required: ['dueAt', 'reminderAt', 'reasoning'],
+          },
+        },
+        store: false,
+      });
+
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+      res.json(parsed);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'AI smart scheduling failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   // GET /api/webhooks
   app.get('/api/webhooks', async (_req: Request, res: Response) => {
     try {
