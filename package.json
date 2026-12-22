@@ -4,16 +4,33 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node server.ts",
-    "build": "tsc --noEmit",
+    "dev": "tsx server.ts",
+    "build": "vite build",
     "lint": "tsc --noEmit",
     "start": "node server.ts"
   },
   "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "dotenv": "^18.0.10",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
     "ejs": "^7.0.2",
     "express": "^5.3.0",
-    "typescript": "^7.1.2"
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "lucide-react": "^1.95.0",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   }
 }

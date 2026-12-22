@@ -1,18 +1,19 @@
 # Todos
 
-Node.js / Express + EJS application migrated from the original Elixir/Phoenix `todos` repository.
+Interactive shared todo workspace and REST API built with React, Vite, Express, Drizzle ORM, and Cloud SQL PostgreSQL.
 
-## Running
+## Features
 
-```bash
-npm install
-npm run dev
-```
+- Create, edit, delete, and mark tasks complete
+- Search and filter tasks by status (`All`, `Active`, `Completed`)
+- Persistent PostgreSQL storage via Drizzle ORM
+- Full REST API with interactive live request runner
 
-The server listens on `http://0.0.0.0:3000`.
+## REST Endpoints
 
-## Endpoints
-
-- `GET /` — Renders the application home page (`views/index.ejs`)
-- `GET /api/todos` — Lists all todos (`{ todos: [{ title, description }] }`)
-- `GET /api/todos/:id` — Retrieves a single todo by ID (`{ todo: { title, description } }`)
+- `GET /api/todos` — List tasks (supports `?status=active|completed` and `?q=search`)
+- `GET /api/todos/:id` — Retrieve a single task by ID
+- `POST /api/todos` — Create a new task (`{ title, description, completed }`)
+- `PATCH /api/todos/:id` — Update a task (`{ title, description, completed }`)
+- `DELETE /api/todos/:id` — Delete a task
+- `POST /api/todos/clear-completed` — Remove all completed tasks
